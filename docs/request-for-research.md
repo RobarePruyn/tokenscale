@@ -20,48 +20,89 @@ Format: each entry has a status, the question, why it matters, what good answers
 
 ---
 
-### Claude serving-mix apportionment (AWS vs Google TPU vs xAI Colossus)
+### Claude serving-mix apportionment (AWS vs Google TPU vs SpaceX Colossus vs others)
 
-**Status**: Open (filed Sweep #3, 2026-08-25).
+**Status**: Open (filed Sweep #3, 2026-08-25; updated Sweep #4, 2026-12-05). Narrowed, not resolved.
 
-**Question**: What fraction of Claude inference runs on AWS vs Google TPU infrastructure vs xAI's Colossus capacity, and how should grid/PUE factors be apportioned across them?
+**Question**: What fraction of Claude inference runs on each provider's infrastructure, and how should grid and PUE factors be apportioned across them?
 
-**Why it matters**: The factor model assumes `inference_provider = "aws"` for all Anthropic usage. Anthropic's October 2025 Google deal (up to 1M TPUs, more than a gigawatt online during 2026) and 2026 Colossus bookings make that assumption increasingly wrong in both directions: Google's fleet PUE (~1.09) is better than AWS's (1.14), while Colossus's Memphis-area gas-heavy supply is worse than either. No traffic split is disclosed.
+**Why it matters**: The factor model assumes `inference_provider = "aws"` for all Anthropic usage. Sweep #4 established from primary sources that this is no longer a safe central assumption, and that the error has a known direction for CO2e (understated).
 
-**What good answers look like**: any Anthropic or partner disclosure of capacity or traffic share; failing that, credible capacity-based estimates (announced TPU/GPU counts x utilization assumptions) with explicit uncertainty.
+**What Sweep #4 established** (citations in `sources.md` A.5, A.7, D.6):
+
+- Anthropic describes its compute as one fungible pool, served "natively across four major chip families (AWS Trainium, Google TPUs, NVIDIA GPUs, and AMD GPUs)" and routed dynamically. No provider split of traffic or inference capacity is published anywhere.
+- SpaceX Colossus is confirmed: all of Colossus 1 (more than 300 MW, over 220,000 GPUs) from May 2026, described by Anthropic as capacity for Claude Pro and Claude Max subscribers, with spend of up to $120.5 billion into 2029 and full delivery expected December 2026.
+- Colossus power is gas-heavy by the operator's own filing (grid power backed by behind-the-meter generation at Colossus; Colossus II able to run entirely on a self-built gas plant). The Memphis grid is eGRID subregion SRTV, 903.3 lb/MWh against 596.3 for SRVC. No PUE or WUE is published.
+- AWS is still named the primary training and cloud provider. The large Google and Broadcom TPU tranche starts in 2027, with a portion online in 2026.
+- Anthropic's own planned sites include dedicated on-site gas generation.
+
+**What is still missing**:
+
+- Any traffic share, inference-capacity share, or statement of which products are served from which provider.
+- A PUE or WUE figure for Colossus or Colossus II, and a sourced emission rate for their behind-the-meter generation.
+- Site-level grid mapping for the Google TPU capacity that serves Claude.
+
+**What good answers look like**: a disclosed share with a date; failing that, a provider's own statement tying a product (Claude Code, the first-party API) to named sites. A capacity-based estimate can now be built from dollar commitments in the prospectus, but dollars per unit of compute differ by chip family, so it would carry a deep-extrapolation band (above 60 percent).
+
+**Decision**: D-R5, signed off 2026-12-05. The AWS-only default stays, the caveat in the factor file was rewritten from the primary sources, and a Memphis reference grid row (`reference-srtv`) was added. No blended default.
 
 ---
 
-### Jegham et al. live dashboard: post-Feb-2025 Claude entries
+### Cache-read and cache-write energy ratios
 
-**Status**: Open (filed Sweep #3, 2026-08-25).
+**Status**: Open (filed Sweep #4, 2026-12-05).
 
-**Question**: Does the Jegham et al. companion dashboard (scraped daily from Artificial Analysis per the paper's Figure 2) carry per-query energy entries for Claude models newer than Feb 2025 that the paper itself lacks?
+**Question**: What do cached-prefix reads and cache writes actually cost in energy, relative to uncached input, at production scale and at agentic context lengths?
 
-**Why it matters**: The paper stops at Claude 3.7 Sonnet, but the dashboard reportedly ingests new models as released. A dashboard entry for any 4.x/5-generation Claude model would be the first third-party per-query number for the current fleet, usable as relative structure the same way Sweep #3 used Table 4.
+**Why it matters**: The file sets cache reads to 0.1x input and cache writes to 1.25x (5-minute) and 2.0x (1-hour) input. All three ratios are copied from price multipliers. On the maintainer's usage they carry 91 percent of reported energy (cache reads 59 percent, cache writes 32 percent), so they outweigh every model-level estimate in the file. The per-row uncertainty band does not cover this.
 
-**Starting points**: the paper's Figure 2 caption names the dashboard; it is a Power BI embed, so scraping may need manual reading.
+**Where Sweep #4 left it** (citations in `sources.md` C.7 to C.9):
 
----
-
-### Anthropic tokenizer-change inflation factor verification
-
-**Status**: Open. v0.1 file estimates the factor from third-party analysis; we'd like a primary source.
-
-**Question**: What's Anthropic's actual tokenizer-change ratio for Opus 4.7 vs 4.6 — i.e., how much more does Opus 4.7 spend in tokens for the same English text?
-
-**Why it matters**: The v0.1 factor file uses `tokenizer_token_count_inflation_factor = 1.175` for Opus 4.7 (the midpoint of a 1.0–1.35× range observed by Caylent's third-party analysis). If we ever surface "per-task" comparisons across model versions, this factor is load-bearing — per-token energy may be lower for Opus 4.7 but per-task energy may be similar or higher because the same task takes more tokens.
+- One measurement exists (Cho et al., EMNLP 2026): cached input at 0.045x to 0.084x of uncached input, on single-GPU, low-concurrency, open-model serving.
+- Two analytical models (Vartziotis et al.; Pizzini Cavagna et al.) argue the cost of a cached context is paid at every decode step and scales with output tokens times context length, not with the cached-token count. For one typical Claude Code request Vartziotis et al. put cached reads at 0.40x of fresh input. Neither model is validated on long cached contexts.
+- No source measures or models a cost difference between 5-minute and 1-hour cache writes.
 
 **What good answers look like**:
 
-- A primary source from Anthropic confirming (or correcting) the 1.0–1.35× range.
-- Per-language tokenizer behavior: the inflation factor probably varies by input language. English is one number; CJK languages might be very different. v0.1 doesn't model this; it should be flagged or addressed.
+- A measured cached-read energy per token on production-style batched serving, at context lengths above 50,000 tokens.
+- Evidence on whether a flat per-cached-token factor is the right structure at all, or whether the factor should depend on output tokens and context length.
+- A schema answer: whether `uncertainty_range_pct` should become per token type, so the cache terms can carry a wider band than output.
+
+**Decisions**: D-R3 and D-R4, signed off 2026-12-05. The 1-hour write value now equals the 5-minute value; the cache-read ratio stays at 0.1x with the evidence range stated in the factor file and in methodology.md. The question stays open until a production-scale measurement exists.
+
+---
+
+### eGRID continuity
+
+**Status**: Open (filed Sweep #4, 2026-12-05).
+
+**Question**: If EPA does not publish eGRID2024, what should the file's CO2e rows be anchored on?
+
+**Why it matters**: Every CO2e value in the file is eGRID2023. EPA's data page, last updated 2026-11-24, lists only 2023 data and states: "No further information is available regarding EPA's publication of further eGRID iterations." The usual January release did not happen in 2026. Grid intensity drifts a few percent a year, so the rows age.
 
 **Starting points**:
 
-- [Vellum benchmarks for Opus 4.7](https://www.vellum.ai/blog/claude-opus-4-7-benchmarks-explained).
-- [Caylent's tokenizer analysis](https://caylent.com/...) (cited in `environmental-factors.toml`).
-- Anthropic's tokenizer source if/when they publish one.
+- https://www.epa.gov/egrid/detailed-data (check each sweep).
+- An unofficial eGRID2024 rebuilt from EPA's public code has been reported (Cornerstone Sustainability Data Initiative). Not verified in Sweep #4 and not reviewed by EPA.
+- EIA state-level and balancing-authority emissions data as an alternative primary source.
+
+**Triggers for action**: EPA publishes eGRID2024; EPA formally discontinues eGRID; or two further sweeps pass with no release, at which point the bands on the CO2e rows should widen.
+
+**Decision**: D-R10, signed off 2026-12-05: stay on eGRID2023.
+
+---
+
+### CLEER dataset: quarterly releases and licence
+
+**Status**: Open (filed Sweep #4, 2026-12-05).
+
+**Question**: Can the CLEER estimates for Claude models be used as relative structure for the factor file, and does the next release cover the models the maintainer actually uses?
+
+**Why it matters**: CLEER (Sustainable AI Group, first release 2026-09-29) is the first third-party source with estimates for current-generation Claude models, from Opus 3 to Fable 5 and Opus 5. They are proxy estimates, not measurements, published per session and not per token. The release has no rows for Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.1 or Fable 5.2, which together are over 90 percent of the maintainer's recent energy.
+
+**Blocker**: the data is CC BY-NC 4.0, and the dashboard terms prohibit using it to "train, benchmark, or validate a competing energy-estimation methodology or dataset without written permission." No CLEER figure is reproduced in this repository.
+
+**Next steps**: D-R6, signed off 2026-12-05: the maintainer requests written permission from Sustainable AI Group, and no CLEER figure is used until it is granted; check the release named 1226 for new model rows; re-read the licence and terms at that time. The methodology report is CC BY 4.0 and can be cited freely (`sources.md` C.10).
 
 ---
 
@@ -100,6 +141,8 @@ Format: each entry has a status, the question, why it matters, what good answers
 - Anthropic publishes their own methodology (currently unannounced).
 - A consensus emerges in academic literature for a non-Google methodology.
 - Google publishes a v2 of their methodology that materially shifts the approach.
+
+**Last checked**: Sweep #4, 2026-12-05. Elsworth et al. is still v1 and Google's 2025 per-prompt figure is unrevised; Oviedo et al. and Jegham et al. are unrevised; no vendor published a new per-query methodology; Llopis-Garcia's token-based accounting method is now peer-reviewed and is compatible with the comprehensive boundary. The choice stands.
 
 ---
 
@@ -202,6 +245,22 @@ The hard trigger above ("must land before the next Anthropic price change") is d
 ## Resolved
 
 (Move entries here when they're answered in `research-log.md`.)
+
+### Jegham et al. live dashboard: post-Feb-2025 Claude entries
+
+**Status**: Resolved by Sweep #4, 2026-12-05. See [research-log.md](research-log.md).
+
+**Resolution**: Yes. The dashboard and its data repository carry Claude 4 Opus, 4.1 Opus, 4 Sonnet, 4.5 Sonnet and 4.5 Haiku. Nothing newer: no Opus 4.5 or later, no Sonnet 4.6, no 5-generation model. The repository's last automated data commit is 2026-07-07; the paper is still v6. Ratios between the newer models swing widely from one daily snapshot to the next, so they are not imported as structure. The one stable signal, that Opus 4 and 4.1 sit at about 0.9x to 2.0x a Sonnet-class model and not at the 5.85x the file carried, was adopted as D-R7 (signed off and applied 2026-12-05).
+
+**Remaining**: none for the dashboard. The same lead author's successor work is tracked under "CLEER dataset" above.
+
+### Anthropic tokenizer-change inflation factor verification
+
+**Status**: Resolved by Sweep #4, 2026-12-05 (primary source found). The value change, 1.175 to 1.30, was signed off as D-R2 and applied 2026-12-05. See [research-log.md](research-log.md).
+
+**Resolution**: The 1.0 to 1.35 range is Anthropic's own (Opus 4.7 launch post, 2026-04-16), not Caylent's; the Caylent post contains no range and no measurement. Anthropic's current documentation gives a central value: "approximately 30% more tokens for the same text," for Claude 4.7 and later models and Claude Mythos Preview. An independent measurement on Claude Code content found a weighted 1.325x. The file's 1.175 is the midpoint of a range Anthropic never offered as a central value; D-R2 proposes 1.30. The field is not read by any code path today.
+
+**Remaining**: per-language variation is real and unmodeled. Measured ratios are about 1.0 for Chinese and Japanese, about 1.35 for Spanish, 1.2 to 1.4 for English prose, and 1.1 for dense JSON. One factor per model cannot represent that; revisit if per-task comparisons across model generations are ever surfaced.
 
 ### Grid-factor uncertainty bands (CO₂e portion)
 

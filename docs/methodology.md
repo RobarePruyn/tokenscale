@@ -52,6 +52,14 @@ Per-event energy at the compute level:
 energy_wh = Σ (tokens_of_type × wh_per_mtok_of_type) / 1_000_000
 ```
 
+**The three cache values are derived from price multipliers, not measured** (revised in research Sweep #4, 2026-12-05):
+
+- Cache reads are set to 0.1x the input value. Published evidence runs from 0.045x to 0.084x, measured on small open models, to about 0.40x in an analytical model of long agentic contexts. That range is wider than the `uncertainty_range_pct` on any row, which is one band per row and not per token type, so the displayed band does not cover it. For cache-heavy usage such as Claude Code, where cache reads can be most of the energy total, this is the largest single uncertainty in the numbers.
+- 5-minute cache writes are set to 1.25x the input value.
+- 1-hour cache writes are set equal to the 5-minute value. Anthropic prices them at 2.0x input, but the difference pays for holding the entry longer; the compute to write a prefix is the same for either lifetime. Before factor file 0.9 this value followed the price.
+
+See [`sources.md`](sources.md) C.7 to C.9 and the open question in [`request-for-research.md`](request-for-research.md).
+
 A null `wh_per_mtok_*` for any token type contributes zero — the math still produces a partial answer rather than refusing to compute. The dashboard separately surfaces "models without factors" so users know when a column is missing.
 
 ### Where the per-model rates come from
@@ -105,6 +113,8 @@ We use the **subregion** number as canonical because that's what eGRID's methodo
 
 Critically: **Anthropic does not publish which AWS region served any given request.** The dashboard resolves region by *user configuration* (`[inference].default_inference_region`), not by observation. This is an honest declared assumption surfaced in the environmental banner at the top of the dashboard. If your usage is split across regions, the CO₂e number reflects your declared region only.
 
+Nor does all Claude inference run on AWS. Anthropic describes one compute pool across AWS, Google, Microsoft and SpaceX capacity, and part of the SpaceX capacity (Memphis, Tennessee) can run on its own natural gas plant. No traffic split is published, so tokenscale keeps the AWS assumption and does not invent a blend. The factor file carries a `reference-srtv` row for the Memphis grid so the difference can be seen: sending 30 percent of energy there in place of us-east-1 raises CO₂e by about 16 percent.
+
 ---
 
 ## Water — direct, regional WUE
@@ -134,7 +144,7 @@ The dashboard's Water KPI defaults to **direct only** to preserve continuity for
 
 **Recycled-water credits** are not modeled separately. Some AWS datacenters use recycled wastewater for cooling (e.g., 18 Loudoun County DCs), which arguably shouldn't count the same as fresh-water draw — material to actual water draw but not yet quantified.
 
-**Hydro attribution** for indirect water uses Macknick's 4,491 gal/MWh (17 L/kWh) median, which attributes 100% of reservoir evaporation to power. This is contested in the literature (reservoirs serve multi-purpose use). We widen the uncertainty band for hydro-heavy regions (NWPP ±60%) to reflect this; refining the hydro coefficient is tracked for a future sweep.
+**Hydro attribution** for indirect water uses Macknick's 4,491 gal/MWh (17 L/kWh) median, which attributes 100% of reservoir evaporation to power. This is contested in the literature (reservoirs serve multi-purpose use). We widen the uncertainty band for hydro-heavy regions (NWPP ±60%) to reflect this; refining the hydro coefficient is tracked for a future sweep. Masanet (2026, [`sources.md`](sources.md) F.5.4) puts a number on the dispute: gross evaporation fully allocated to power gives 84 liters per kWh of hydro generation, against 4.32 on a net basis shared across all reservoir uses. tokenscale uses the gross, fully allocated basis, so its indirect water figure for hydro-heavy grids sits at the high end.
 
 ---
 
@@ -214,7 +224,7 @@ A few framing notes to keep in mind when looking at the environmental view:
 
 - **The numbers are estimates within ± bands.** Even the "primary" sources carry their own uncertainty; multi-step derivations stack uncertainty on uncertainty. The dashboard combines model and grid bands via quadrature for CO₂e and water; the result is a floor, not a ceiling, on real uncertainty.
 - **Region is your declared assumption.** Unless you happen to know Anthropic's request-routing logic, the CO₂e and water numbers reflect the region you set in `[inference].default_inference_region`. If you're worldwide and don't know where your inference ran, the configured region is a defensible-but-arguable best guess.
-- **Comparisons across model versions are tricky.** A new model version might consume fewer Wh per output token but more output tokens per task (because of tokenizer changes — see Opus 4.7's reported 1.0–1.35× ratio). Per-task comparisons across versions need the tokenizer-inflation factor; the factor file carries it where we know it, defaults to 1.0× where we don't.
+- **Comparisons across model versions are tricky.** A new model version might consume fewer Wh per output token but more output tokens per task (because of tokenizer changes: Anthropic states the tokenizer introduced with Opus 4.7 produces approximately 30 percent more tokens for the same text, within a range of roughly 1.0x to 1.35x by content type). Per-task comparisons across versions need the tokenizer-inflation factor; the factor file carries it where we know it, defaults to 1.0× where we don't.
 - **Cost ≠ environmental impact.** The dashboard's "Counterfactual API cost" and "Net value" math is about money, not joules. The two correlate but not 1:1 — a model with cheaper output tokens can still consume more energy per token than a more expensive alternative if it's deployed less efficiently.
 
 ---
@@ -223,7 +233,8 @@ A few framing notes to keep in mind when looking at the environmental view:
 
 Things v0.1 does NOT do well, with where to follow up:
 
-- Anthropic tokenizer-change factor verification (currently using a third-party estimate).
+- Energy of cache reads and cache writes: the ratios follow price multipliers and no production-scale measurement exists.
+- Claude's serving mix across AWS and other providers: no traffic split is published.
 - Non-US AWS region eGRID equivalents (currently us-east-1 / us-east-2 / us-west-2 only).
 - Periodic re-verification that Google's comprehensive methodology remains the right canonical choice.
 - Amortized model-training cost (energy / CO₂e / water) per served token, for full-lifecycle accounting (aspirational; gated on Anthropic publishing training compute or a defensible third-party estimate).

@@ -6,6 +6,20 @@ Newest releases on top. Unreleased changes accumulate under `## Unreleased`.
 
 ---
 
+## Unreleased
+
+**Research Sweep #4: factor file 0.8 to 0.9.** The quarterly review found no measurement of any Claude 4.x or 5-generation model, so no current-generation input or output value moves. Decisions D-R2 to D-R10 were signed off 2026-12-05; the record is the 2026-12-05 entry in `docs/research-log.md`.
+
+- **Reported energy falls for anyone using 1-hour prompt caching.** `wh_per_mtok_cache_write_1h` now equals the 5-minute value (1.25x input) on every Anthropic row. It was 2.0x input, copied from the price, but the price difference pays for retention time, not compute. On the maintainer's data, energy, CO2e and water fall 8.7 percent over the last 90 days and 9.1 percent all time. The rows are revised in place, so historical periods move as well.
+- **Opus 4, Opus 4.1 and Opus 3 lowered** from the 3x price proxy (1,170 / 5,850 Wh per MTok) to 390 / 1,950 for Opus 4 and 4.1 and 600 / 2,970 for Opus 3, on the evidence of third-party relative estimates. Usage on those models reports 67 and 49 percent less energy. Still ESTIMATES, bands 50 and 60.
+- **2023 grid rows** use AWS's disclosed 2023 figures: PUE 1.12 for Ohio and 1.13 for Oregon (was 1.15), on-site WUE 0.18 (was 0.15). Affects events dated 2023 only.
+- **New reference grid row `reference-srtv`**: the Memphis, Tennessee grid (0.410 kg CO2e per kWh), where part of Claude's non-AWS capacity sits. Nothing uses it unless selected. The serving-mix caveat in the factor file is rewritten from primary sources; the default stays AWS-only because no traffic split is published.
+- **Cache-read energy stays at 0.1x input**, with the evidence range (0.045x to 0.40x) now stated in the factor file and `docs/methodology.md` as the largest uncertainty for cache-heavy usage.
+- **Tokenizer inflation factor** 1.175 to 1.30 on Opus 4.7 and later, now cited to Anthropic. Informational; no computation reads it.
+- **Citations corrected**: the eGRID2023 release date, and first-party sources for the Opus 5.5 and Fable 5.2 notes. `pricing.toml` 1.5 to 1.6 is citation text only: no rate changed.
+
+---
+
 ## v0.1.27, 2026-12-05
 
 **Budget connector, phase 1: capture.** First of four phases in `docs/roadmap-budget-connector.md` (D1 through D3 signed off 2026-12-05). This release only collects; nothing in the dashboard or API changes yet. It ships first because the later phases (the MCP connector, calibration, forecasting) need weeks of the data it starts recording.

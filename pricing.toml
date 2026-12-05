@@ -45,8 +45,11 @@
 
 schema_version = 1
 file_status    = "production"
-file_version   = "1.5"
-file_published = "2026-11-13"
+file_version   = "1.6"
+file_published = "2026-12-05"
+# v1.6 (2026-12-05): citation text only, no rate changes. Research Sweep #4
+# (D-R9b) found the first-party launch post for Fable 5.2 and Mythos 5.2;
+# launch_date_source on both rows now cites it. The launch date is unchanged.
 # v1.2 (2026-08-02): full model coverage, every Anthropic model ever
 # released, plus the D1 alias table. Every rate below traces to a source
 # named in launch_date_source; rows labeled ESTIMATE in notes say so and why.
@@ -159,7 +162,7 @@ cache_write_5m_multiplier = 1.25
 cache_write_1h_multiplier = 2.00
 source_url                = "https://platform.claude.com/docs/en/about-claude/pricing"
 source_accessed_at        = "2026-11-13"
-launch_date_source        = "Launch 2026-11-09: the model-deprecations page's retirement commitment 'not sooner than November 9, 2027' (launch plus one year, the pattern every 5-generation model has followed) and press coverage of the launch day (https://www.implicator.ai/anthropic-fable-5-2-mythos-5-2-price-cut/, https://letsdatascience.com/news/anthropic-releases-claude-fable-52-and-mythos-52-models-06ebb34e). No first-party announcement URL was indexed when this row was written. Sourced, exact. Cache read 0.025x input per pricing page footnote 1."
+launch_date_source        = "Launch 2026-11-09: Anthropic's launch post, https://www.anthropic.com/claude-fable-and-mythos-5-2 (first-party; read 2026-12-05, research Sweep #4). Corroborated by the model-deprecations page's retirement commitment 'not sooner than November 9, 2027' (launch plus one year, the pattern every 5-generation model has followed) and by press coverage of the launch day (https://www.implicator.ai/anthropic-fable-5-2-mythos-5-2-price-cut/, https://letsdatascience.com/news/anthropic-releases-claude-fable-52-and-mythos-52-models-06ebb34e), which was the only source when this row was first written. Sourced, exact. Cache read 0.025x input per pricing page footnote 1."
 
 [[providers.anthropic.models."claude-mythos-5-2"]]
 display_name              = "Claude Mythos 5.2"
@@ -171,7 +174,7 @@ cache_write_5m_multiplier = 1.25
 cache_write_1h_multiplier = 2.00
 source_url                = "https://platform.claude.com/docs/en/about-claude/pricing"
 source_accessed_at        = "2026-11-13"
-launch_date_source        = "Same launch and rate card as Fable 5.2 (same underlying model; limited availability through Anthropic's verification programs). Deprecations page: Active, retirement not sooner than 2027-11-09. Sourced, exact."
+launch_date_source        = "Same launch and rate card as Fable 5.2 (same underlying model; limited availability through Anthropic's verification programs). Launch post: https://www.anthropic.com/claude-fable-and-mythos-5-2 (first-party; read 2026-12-05, research Sweep #4). Deprecations page: Active, retirement not sooner than 2027-11-09. Sourced, exact."
 
 [[providers.anthropic.models."claude-fable-5-1"]]
 display_name              = "Claude Fable 5.1"

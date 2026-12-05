@@ -6,6 +6,159 @@ Newest entries appear at the top.
 
 ---
 
+## 2026-12-05: Sweep #4, quarterly review (measurements, serving mix, eGRID, disclosures, tokenizer, literature)
+
+Status: research complete. The maintainer signed off D-R2 to D-R10 on 2026-12-05, all as recommended, and they were applied the same day: `environmental-factors.toml` 0.8 to 0.9, `pricing.toml` 1.5 to 1.6. Not yet released. The heading uses a colon where earlier entries used a dash, per the house rule on dashes.
+
+### Question
+
+Seven questions, from `request-for-research.md` and the Sweep #3 carry-forward:
+
+1. Does any first-party or third-party energy measurement exist for a Claude 4.x or 5-generation model?
+2. Does the Jegham et al. live dashboard carry Claude entries newer than February 2025?
+3. What is the Claude serving mix across AWS, Google TPU and xAI Colossus, and how should grid and PUE factors be apportioned?
+4. Has EPA published eGRID2024?
+5. Have AWS, Google or Anthropic published updated PUE, WUE or carbon figures?
+6. Is there a primary source for the Opus 4.7 tokenizer inflation factor?
+7. Anything else material in the LLM-impact literature since 2026-08-25?
+
+### Methodology
+
+Seven research runners, one per question, each required to return URL, access date and verbatim figure for every claim. Every figure this entry relies on was then re-read from its primary source by the sweep owner (direct fetch of the page or file, or a browser session where the host refuses plain fetches: SEC EDGAR and the Power BI dashboard). Items a runner reported that were not independently opened are listed separately at the end of Findings and are not used for any proposal. Effect sizes were computed against the maintainer's usage database, opened read-only, using file version 0.8.
+
+Baseline for effect sizes (IT energy before PUE, file version 0.8): last 90 days (2026-09-06 on) 1,933 kWh; all time 3,257 kWh. Share by token type, last 90 days: cache reads 59.4 percent, 1-hour cache writes 23.1, output 8.8, 5-minute cache writes 8.7, uncached input under 0.1. Fable 5.1 and 5.2 are 70 percent of the 90-day total, Opus 5.5 is 22 percent, Opus 5 is 7 percent, Haiku 5.5 is 0.01 percent.
+
+### Source corpus (this cycle)
+
+All accessed 2026-12-05. Full citations in docs/sources.md at the anchors given.
+
+- Anthropic final prospectus, Form 424B4, filed 2026-11-19 (A.5).
+- Anthropic launch posts for Opus 5.5 (2026-09-22), Haiku 5.5 (2026-10-07), Fable 5.2 and Mythos 5.2 (2026-11-09) (A.6).
+- Anthropic compute announcements: Amazon (2026-04-20), Google and Broadcom (2026-04-06), SpaceX (2026-05-06), Series H (2026-05-28) (A.7).
+- Anthropic tokenizer statements: Opus 4.7 launch post, pricing page, token-counting page, Opus 5.5 and Haiku 5.5 migration guides (A.8).
+- Anthropic voluntary-commitments page, "Last updated July 23, 2026" (A.4, re-verified as A.9).
+- SpaceX Form S-1/A no. 2 (D.6).
+- AWS per-region PUE and WUE page and its downloadable figures file (D.5, re-verified); Google data center efficiency page (D.7); Elsworth et al. arXiv:2508.15734 (B.1.1, still v1).
+- EPA eGRID data page, summary tables rev2 PDF, known-issues page (E.1, E.2.1, E.4).
+- Jegham et al. arXiv:2505.09598 (still v6), its Power BI dashboard and its data repository (C.1.2).
+- CLEER technical report and dataset, Sustainable AI Group, 2026-09-29 (C.10).
+- Vartziotis et al. arXiv:2611.20873 (C.7); Pizzini Cavagna et al. arXiv:2611.03330 (C.8); Cho et al. arXiv:2605.27787 v2, EMNLP 2026 (C.9); Llopis-Garcia arXiv:2606.10660 v4, now published (C.5, updated); Masanet arXiv:2610.04735 (F.5.4).
+- Claude Code Camp tokenizer measurement, 2026-04-16 (G.7).
+
+### Findings
+
+**Q1. Claude 4.x and 5-generation measurements: none exists.** No first-party or third-party measurement of any Claude 4.x or 5.x model was found. What is new:
+
+1. Anthropic's prospectus contains no energy or emissions data. In the full text, "emission", "greenhouse", "Scope 1", "gigawatt", "renewable", "PUE" and "per query" each occur zero times.
+2. Opus 5.5 now has a first-party compute statement. The launch post says: "Opus 5.5 requires less compute to serve than Opus 5, and its pricing reflects that," with the per-token price "20% less than Opus 5." The 2026-10-07 entry applied 0.8x from the price cut; this sentence is the first-party support for reading that cut as a compute signal. The same post confirms the 40 percent figure is per task ("costs less per token than Opus 5 and uses fewer tokens per task, which nets out to a 40% drop in costs").
+3. Fable 5.2 has no equivalent statement. The first-party post (not indexed when the v0.8 row was written) says the models "generate outputs up to 30% faster than Claude Fable 5.1 and Claude Mythos 5.1, and they're available at a lower price." Speed and price only, so the held-flat decision stands, now on a first-party citation.
+4. Haiku 5.5 has no compute statement either. The post says "On average, it now costs around 75% less to run," and its footnote defines that as price and tokens per task. Held flat stands. On the maintainer's usage the row carries 0.01 percent of energy, so the decision the 2026-10-07 entry named as most likely to need revision is also the one with the least effect.
+5. A new third-party dataset, CLEER (Jegham, Koh, Gamazaychikov, Luccioni; Sustainable AI Group; 2026-09-29), publishes per-session energy estimates for 15 Claude models from Opus 3 to Fable 5 and Opus 5. These are proxy estimates (open models measured on GPUs, closed models projected from them), not measurements, and the dataset states "Per-token energy intensities are not published." It has no rows for Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.1, Fable 5.2 or any Mythos model; releases are quarterly and the next is named 1226. The data licence is CC BY-NC 4.0 and the dashboard terms prohibit using the data to "train, benchmark, or validate a competing energy-estimation methodology or dataset without written permission." For that reason no CLEER figure is reproduced in this repository and none is proposed for the factor file; see D-R6.
+
+**Q2. Jegham dashboard: yes, but stale and not usable as structure.** The dashboard and its data repository carry Claude 4 Opus, 4.1 Opus, 4 Sonnet, 4.5 Sonnet and 4.5 Haiku. Nothing newer: no Opus 4.5 or later, no Sonnet 4.6, no 5-generation model. The paper is still v6. The repository's last automated data commit is 2026-07-07, and the dashboard's "Last Refresh" stamp is a page clock, not a data date. Two things make the post-February-2025 entries unsuitable for the Sweep #3 treatment (import ratios against a pin):
+
+1. Same-day ratios between the newer models are unstable. Haiku 4.5 against Sonnet 4.5, medium prompt, is 1.05 on 2025-11-15, 0.59 on 2026-01-15 and 0.81 on 2026-07-07 (repository snapshots of those dates). The estimates are latency-driven and every Claude model is assigned the same hardware class ("Large").
+2. One signal is stable across all three snapshots: Opus 4 and Opus 4.1 sit at about 0.9x to 2.0x a Sonnet-class model (4 Sonnet, 4.5 Sonnet or 3.7 Sonnet, same day, all three prompt sizes; 27 of the 33 comparisons fall between 1.2x and 1.9x), never near the 5.85x the file carries (1,170 against 200 Wh/MTok input). See D-R7.
+
+**Q3. Serving mix: still no traffic split, but the AWS-only assumption is now contradicted by primary sources.**
+
+1. Anthropic describes compute as one pool: "The fungible pool can support all workloads dynamically, including research, model development, serving customers, and internal usage of Claude," and "We train and serve Claude natively across four major chip families (AWS Trainium, Google TPUs, NVIDIA GPUs, and AMD GPUs)" (prospectus).
+2. The SpaceX arrangement is confirmed and large. Anthropic, 2026-05-06: "We've signed an agreement with SpaceX to use all of the compute capacity at their Colossus 1 data center," giving "more than 300 megawatts of new capacity (over 220,000 NVIDIA GPUs) within the month," and "This additional capacity will directly improve capacity for Claude Pro and Claude Max subscribers." The prospectus: "we agreed to spend an aggregate of up to $120.5 billion over terms extending into 2029, consisting of approximately $3.1 billion in the aggregate per month once all capacity has been delivered, which we expect in December 2026." For scale, the prospectus reports cost of revenue of $4,812 million and research and development of $19,240 million for the nine months ended 2026-09-30.
+3. Colossus power is gas-heavy by the operator's own description. SpaceX S-1/A: "COLOSSUS II is capable of operating entirely by our self-built behind-the-meter gigawatt-scale natural gas power plant," and "At COLOSSUS, our grid power capabilities are designed to purchase power from the grid as available, and to rely on our behind-the-meter, self-generated power and Megapack installations when grid power is curtailed." Colossus is in Memphis, Tennessee, which is eGRID subregion SRTV: 903.3 lb/MWh, against 596.3 for SRVC (us-east-1). No PUE or WUE is published for either site.
+4. AWS remains the stated primary: "We continue to choose AWS as our primary training and cloud provider for mission-critical workloads" (2026-04-20), with "over one million Trainium2 chips to train and serve Claude."
+5. The Google capacity is later than the file's caveat says. Anthropic, 2026-04-06: "multiple gigawatts of next-generation TPU capacity that we expect to come online starting in 2027." The prospectus says of the Broadcom TPU leases: "a portion of which began to come online in 2026, with additional capacity expected to come online starting in 2027." The file's "more than a gigawatt online during 2026" needs rewording.
+6. First-party API routing is not tied to a provider. The data-residency documentation says of the default: "Inference may run in any available geography for optimal performance and availability."
+7. Anthropic's own planned sites add another gas exposure: "certain of our planned data center facilities rely on dedicated on-site natural gas-fired generation" (prospectus).
+
+Direction of the error is therefore known (the file understates CO2e for any share served from Memphis) and its size is not. Illustration only: a 30 percent share served on the SRTV grid average, the rest on us-east-1, raises CO2e per kWh from 0.270 to 0.312, which is 16 percent. Behind-the-meter gas would be higher than the grid average; no sourced figure is adopted here.
+
+**Q4. eGRID2024: not released.** EPA's data page (last updated 2026-11-24) is headed "eGRID with 2023 Data" and states: "No further information is available regarding EPA's publication of further eGRID iterations." Every grid value in the file was re-read from the rev2 summary tables and matches. Correction to our own record: eGRID2023 was released 1/15/2025, with Revision 2 on 6/12/2025; the 2025-09-29 date in docs/sources.md E.2.1, in the 2026-04-28 entry below, and in the factor file's grid header is wrong. No value is affected.
+
+**Q5. Vendor disclosures: no carried value has changed.** AWS global and per-region PUE and WUE for data years 2024 and 2025 match the file exactly; 2025 is still the latest year. Google: "In 2025, the average annual power usage effectiveness for our global fleet of data centers was 1.09." Elsworth et al. is still v1. Anthropic publishes no PUE, WUE, carbon or per-query figure. One addition: the AWS figures file carries per-region PUE for 2022 and 2023 (2023: N. Virginia 1.15, Ohio 1.12, Oregon 1.13) and a 2023 global WUE of 0.18, which the file's 2023 rows record as "NOT disclosed". See D-R8.
+
+**Q6. Tokenizer: primary source found; the file's attribution is wrong and its value is low.**
+
+1. The range is Anthropic's. The Opus 4.7 launch post says the same input can map to more tokens, roughly 1.0 to 1.35 times "depending on the content type".
+2. The Caylent post the file credits contains no range and no measurement.
+3. Anthropic's current central statement is 30 percent. Pricing page: "This tokenizer produces approximately 30% more tokens for the same text," applying to "Claude 4.7 and later models and Claude Mythos Preview"; "Claude Sonnet 4.6 and earlier models use the previous tokenizer."
+4. An independent measurement on Claude Code content agrees: weighted 1.325x across seven real samples through the token-counting endpoint (8,254 to 10,937 tokens); English prose alone 1.20, dense JSON 1.13, Chinese and Japanese 1.01.
+5. The field `tokenizer_token_count_inflation_factor` is not read anywhere in the code, so no reported number depends on it today.
+
+**Q7. Literature: the material new work is on cached context.**
+
+1. Vartziotis et al. (arXiv:2611.20873, preprint) analyze a Claude Code trace of nearly one billion tokens and find "94.8% of all API-reported tokens are cached-context reads" (rendered from the paper's markup) and "For every generated token, approximately 260 cached tokens are read." Their cache-aware analytical estimator gives "approximately 250 kWh for the workload, compared with approximately 10 kWh from the output-based estimator EcoLogits," with the caveat "Neither estimator has been validated on long cached contexts." For a typical request they put the cached tokens at 3.7 Wh of attention reads against 9.3 Wh if processed as fresh input, a ratio of 0.40.
+2. Pizzini Cavagna et al. (arXiv:2611.03330, under review) fit a model to measured H100 traces: "prefix caching removes most of the prefill cost (−93%), but not KV-cache cost, so even a cached agentic request costs 4.8× more." In their agentic scenario each additional output token costs 11.8x what it costs at chat length.
+3. Cho et al. (arXiv:2605.27787 v2, EMNLP 2026) is the only measured split found. Regression coefficients in mJ per token (uncached input, cached input, output): 30.50, 1.36, 967 on one configuration; 6.43, 0.54, 660 on a second; 33.97, 2.04, 3,512 on a third. Cached input is therefore 0.045x to 0.084x of uncached input; output is 32x to 103x of uncached input. Single GPU, low concurrency, open models, GPU energy only.
+4. Reading these against the file: the file's cache-read ratio (0.1x input) sits inside the evidence range of 0.045x (measured, small scale) to 0.40x (analytical, unvalidated). The file's output-to-input ratio (5x) is far below every low-batch measurement, but uncached input is under 0.1 percent of the maintainer's energy, so that ratio barely matters here. What does matter is that 91 percent of the maintainer's reported energy rests on cache-read and cache-write ratios that follow pricing. The 1-hour cache-write ratio (2.0x input) has no support in any source: the papers that model cache writes treat them as prefill plus a KV write, with retention excluded. See D-R3 and D-R4.
+5. Llopis-Garcia is now peer-reviewed (Sustainable Production and Consumption 70 (2026) 320-347). The spend-based overstatement figure changed from "10-40x" in v1 to "1.7 to 12.3 times" in v4.
+6. Masanet (arXiv:2610.04735) quantifies the hydro attribution problem the file flags: a hydropower factor from gross evaporation fully allocated to power is "84 liters/kWh", against "4.32 liters/kWh" for net evaporation with equal allocation, and 85 percent of reviewed studies do not disclose their basis. The file discloses its basis (Macknick, full allocation) and widens the band; no change proposed, and the best-practice wording is worth adopting in docs/methodology.md.
+7. Methodology standing: Elsworth et al. unrevised, Oviedo et al. unrevised and uncontested, Jegham et al. unrevised. No vendor published a new per-query figure. The comprehensive methodology remains the right canonical choice this cycle.
+
+**Reported by runners, not independently opened, not used for any proposal:** Ruf and Detyniecki arXiv:2610.19819 (HotCarbon 2026; output-to-input energy ratio); Horswill et al. arXiv:2609.33965 (Greenpixie methodology); Davis et al., Environmental Research Communications 8(11) 115032 (water-use reporting standard); Manya et al. arXiv:2608.12350 (latency-based, Opus 4.7 and Haiku 4.5); Artificial Analysis output-speed pages for Haiku 5.5 and Opus 5.5; third-party reports that EPA has paused eGRID (Union of Concerned Scientists, 2026-08-03; Climate Action Reserve memo, 2026-05-14) and an unofficial eGRID2024 rebuilt from EPA's public code (Cornerstone Sustainability Data Initiative, 2026-03-17); Google 2026 Environmental Report; Amazon 2025 Sustainability Report; Epoch AI and Measured AI capacity estimates for Anthropic-linked sites.
+
+### Decisions (signed off 2026-12-05, all as recommended)
+
+Sign-off: the maintainer approved D-R2 through D-R10 as recommended on 2026-12-05. The options are kept below as they were proposed, for the record. Numbering continues from D-R1 (Sweep #3). Effects are on the maintainer's reported IT energy unless stated; CO2e and water move in proportion.
+
+**D-R2. Tokenizer inflation factor.** Options: (A) keep 1.175 and correct the citation only; (B) 1.30, Anthropic's stated central value; (C) 1.325, the measured value for Claude Code content (seven samples, secondary). Recommendation: B, citing the pricing page as primary and the launch post for the 1.0 to 1.35 range, on every row from Opus 4.7 on. ESTIMATE retained: Anthropic gives no method. Effect: none on any reported number; the field is unused in code.
+
+**D-R3. Energy of 1-hour cache writes.** Today `wh_per_mtok_cache_write_1h` is 2.0x input and `wh_per_mtok_cache_write_5m` is 1.25x input, copied from the price multipliers. The price difference pays for retention time; the compute to write a prefix is the same for either lifetime. Options: (A) keep 2.0x; (B) set the 1-hour value equal to the 5-minute value, 1.25x input; (C) set both to 1.0x input. Recommendation: B, applied in place to every Anthropic row with caching (the Sweep #3 precedent for in-place revision). ESTIMATE: derivation from first principles, no measurement of write cost exists; bands unchanged. Effect: last 90 days minus 8.7 percent (167 kWh of 1,933); all time minus 9.1 percent (296 kWh of 3,257). Option C would be minus 13.3 percent on the 90-day window.
+
+**D-R4. Energy of cache reads.** Options: (A) keep 0.1x input, record the evidence range (0.045x measured at small scale to 0.40x analytical) in the file header and docs/methodology.md, and state that the per-row band does not cover it; (B) 0.05x following Cho et al., minus 30 percent on the 90-day window; (C) move toward the analytical models, plus 59 percent at 0.2x and plus 178 percent at 0.4x. Recommendation: A. The one measurement supports a value at or below 0.1x, the two models argue for more, and neither is production scale. Sub-option A2, not recommended yet: raise `uncertainty_range_pct` on cache-dominated rows above 60. The schema has one band per row, not per token type; filed as a new question.
+
+**D-R5. Serving mix.** Options: (A) keep AWS-only and rewrite the caveat with the primary facts above; (B) A, plus add a reference grid row for the Memphis grid (SRTV, 903.3 lb/MWh, 0.410 kg/kWh, PUE and water null as on the existing CAMX reference row) so a user can select it and the Sources panel can show the comparison; (C) introduce a blended default with assumed provider shares. Recommendation: B. No traffic split exists, so any blend would be invented, but the Colossus arrangement, its tie to Pro and Max subscriber capacity, and its power supply are all primary-sourced and should be visible. Effect: none on default numbers. Documented sensitivity: plus 16 percent CO2e at a 30 percent SRTV share.
+
+**D-R6. CLEER dataset.** Options: (A) record its existence, coverage, method and licence only, reproduce no figure, propose nothing from it; (B) A, and request written permission from Sustainable AI Group to use model-to-model ratios, then revisit when the 1226 release lands; (C) import ratios now under a non-commercial reading of the licence. Recommendation: B. Whether this project counts as non-commercial is the maintainer's call, and the dashboard terms separately restrict validating another methodology. A private comparison was made for the maintainer during this sweep and is deliberately not recorded here.
+
+**D-R7. Opus 4, Opus 4.1 and Opus 3 rows.** The file sets these to 3x the Opus 4.5 anchor (1,170 / 5,850 Wh/MTok) because they were priced 3x. Jegham repository snapshots on three dates put Opus 4 and 4.1 at about 0.9x to 2.0x a Sonnet-class model, which on the file's Sonnet level (200 / 990) is 180 to 400 input and 890 to 1,980 output. Options: (A) keep; (B) set Opus 4 and Opus 4.1 to the Opus 4.5 anchor, 390 / 1,950, the top of that range, band 50; set Opus 3 to 600 / 2,970 (3.0x the 3.7 Sonnet pin, from the 2025-11-15 snapshot's 2.6x to 3.2x), band 60. Recommendation: B. ESTIMATE, same reasoning as Sweep #3: the absolute scale of the source is disputed, its ratios are imported against the file's level. Effect on the maintainer: none (no events on these models). For any user with 2025 Opus usage: minus 67 percent on Opus 4 and 4.1, minus 49 percent on Opus 3.
+
+Two notes added when D-R7 was applied. First, a correction: the range as first proposed read 1.05x to 2.0x, which left out the lowest short-prompt comparisons (0.89x and 0.93x against 4 Sonnet on 2025-11-15). The corrected range is wider at the bottom, so the adopted value, already the top of the range, is more likely high than low; the recommendation does not change. Second, terms: the repository README limits the dataset to research and informational use and requires written permission for commercial use, redistribution or inclusion in commercial products or services (`sources.md` C.1.2). D-R7 uses the snapshots as evidence for a ratio and sets values that are the file's own anchors (the Opus 4.5 row, and a multiple of the 3.7 Sonnet pin); no repository figure enters the factor file. Whether that use sits inside the terms is the maintainer's call. Raised at application; the maintainer confirmed the same day (2026-12-05) that tokenscale is free, not a commercial product and exists for research purposes, so the use stands.
+
+**D-R8. AWS 2023 grid rows.** Options: (A) leave the 2023-01-01 rows on the 2024 global figures; (B) use the disclosed 2023 values: PUE 1.12 for Ohio and 1.13 for Oregon (N. Virginia stays 1.15), and the 2023 global WUE of 0.18 in place of 0.15 on all three. Recommendation: B. Primary, already in hand. Effect on the maintainer: none (earliest event 2026-04). For 2023 events: facility energy and CO2e minus 2.6 percent in Ohio and minus 1.7 percent in Oregon; on-site water plus 20 percent.
+
+**D-R9. Note and citation corrections with no numeric effect.** (a) Opus 5.5 note: add the first-party "requires less compute to serve" sentence. (b) Fable 5.2 and Mythos 5.2 notes: replace "per press" with the first-party post; same for `launch_date_source` on the two rows in `pricing.toml`. (c) Anthropic provider caveat: reword the Google timing and add the SpaceX facts. (d) Grid header: correct the eGRID2023 release date. (e) Opus 4.7 note: credit the tokenizer range to Anthropic, not Caylent. Recommendation: adopt all five.
+
+**D-R10. Unofficial eGRID2024.** Options: (A) stay on eGRID2023 until EPA publishes; (B) adopt the third-party rebuild. Recommendation: A. The rebuild has not been reviewed by EPA and was not independently verified in this sweep; the reported average change (about 3 percent) is inside every CO2e band the file carries. Revisit if EPA formally discontinues the dataset.
+
+No change is proposed for Haiku 5.5, Sonnet 5 and 5.5, Opus 4.5 through Opus 5, or the Fable and Mythos energy values.
+
+### What changed in `environmental-factors.toml`
+
+Applied 2026-12-05 after sign-off. File version 0.8 to 0.9.
+
+- D-R3: `wh_per_mtok_cache_write_1h` set equal to `wh_per_mtok_cache_write_5m` on all 28 Anthropic rows that carry cache values (25 moved; the three D-R7 rows were set directly). Measured on the same data before and after, the maintainer's IT energy goes from 1,937.7 to 1,769.9 kWh over the last 90 days (minus 8.7 percent) and from 3,262.2 to 2,965.8 kWh all time (minus 9.1 percent).
+- D-R7: Opus 4 and Opus 4.1 to 390 / 1,950 Wh/MTok (cache read 39, writes 488), band 45 to 50. Opus 3 to 600 / 2,970 (cache read 60, writes 750), band stays 60. Notes rewritten with the derivation.
+- D-R2: `tokenizer_token_count_inflation_factor` 1.175 to 1.30 on the 14 rows from Opus 4.7 on, with the source stated in the Anthropic header comment.
+- D-R8: 2023-01-01 grid rows. PUE 1.15 to 1.12 (Ohio) and 1.15 to 1.13 (Oregon); N. Virginia stays 1.15 and now cites the regional figure. On-site WUE 0.15 to 0.18 on all three. Source URLs moved to the current AWS page.
+- D-R5: serving-mix caveat on the Anthropic provider block rewritten from the primary sources above. New grid row `reference-srtv` (SRTV, 903.3 lb/MWh, 0.410 kg/kWh; PUE and water unset). Its CO2e band is 15, derived as in Sweep #1 from eGRID 2019, 2020, 2022 and 2023 (955.6, 839.2, 938.6, 903.3 lb/MWh; range 12.8 percent of the mean, standard deviation 4.9 percent), rounded up. The band covers the grid's year-to-year variation only, not the gap between the grid mix and a site that can run on its own gas plant.
+- D-R4: no value change. The Anthropic header comment now states the cache conventions, the evidence range for cache reads (0.045x to 0.40x of input) and that the per-row band does not cover it. `docs/methodology.md` says the same.
+- D-R9: (a) Opus 5.5 note now quotes the launch post. The earlier note's quotation ("costs 40% less to run than Opus 5") is not the post's wording and its reading of the 40 percent figure as including the cache-read cut was wrong: the post attributes it to a lower per-token price and fewer tokens per task. The applied step (0.8x, the per-token price move) is unchanged. (b) Fable 5.2 and Mythos 5.2 notes cite the first-party post. (c) Provider caveat, as under D-R5. (d) Grid header carries the correct eGRID2023 release dates. (e) Opus 4.7 note credits the tokenizer range to Anthropic.
+- D-R10: no change; the grid header records that eGRID2024 has not been published.
+- `disclosure_status_accessed` on the Anthropic block moved to 2026-12-05.
+
+`pricing.toml` 1.5 to 1.6: `launch_date_source` on the Fable 5.2 and Mythos 5.2 rows now cites the launch post. No rate, multiplier or date changed.
+
+D-R6 changes no file. The permission request to Sustainable AI Group is the maintainer's to send; a draft was prepared 2026-12-05. Sustainable AI Group publishes no email address: its terms (Section 9) direct questions to the contact form on its site.
+
+Checks run: `cargo test -p tokenscale-core` (57 passed, including the tests that load both real files and the pricing production gate) and the factor lookup and sync tests in `tokenscale-store` (9 passed, in-memory databases). The production database was opened read-only for the before and after totals and was not otherwise touched; it picks up the new factors on the next `tokenscale serve` start with a rebuilt binary.
+
+### Resolved from `request-for-research.md`
+
+- "Jegham et al. live dashboard: post-Feb-2025 Claude entries": resolved (answer above).
+- "Anthropic tokenizer-change inflation factor verification": primary source found; the value change is D-R2.
+
+Updated, still open: serving-mix apportionment. Newly filed: cache-read and cache-write energy ratios; eGRID continuity; CLEER releases and licence.
+
+### Carry-forward
+
+- CLEER release 1226: check for 5.5-generation and Fable 5.1 / 5.2 rows, subject to D-R6. No permission request or reply is on record as of 2026-12-05.
+- Haiku 5.5: still held flat with no measurement; negligible on the maintainer's usage.
+- eGRID2024: check EPA's data page each sweep; the page currently promises nothing.
+- Serving mix: watch for any traffic or inference-capacity split, and for a PUE or WUE figure for Colossus.
+- Cache energy: watch for a production-scale measurement of cached-prefix reads; this is now the largest single uncertainty in the maintainer's numbers.
+
+---
+
 ## 2026-10-07 — Model additions: Claude 5.5 generation and 5.1 flagships (v0.1.23)
 
 ### Question
