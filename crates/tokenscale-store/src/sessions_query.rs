@@ -600,6 +600,7 @@ source_accessed_at        = "2026-05-21"
             parent_uuid: None,
             git_branch: None,
             raw: None,
+            captures: tokenscale_core::EventCaptures::default(),
         }
     }
 

@@ -23,7 +23,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokenscale_core::{Event, FileSnapshot, ToolResult, ToolUse};
+use tokenscale_core::{Event, EventCaptures, FileSnapshot, ToolResult, ToolUse};
 use tracing::debug;
 
 const SOURCE_KIND: &str = "claude_code";
@@ -134,7 +134,32 @@ struct AssistantPayload {
     #[serde(rename = "gitBranch", default)]
     git_branch: Option<String>,
 
+    /// v0.1.27 captures (D3, `docs/roadmap-budget-connector.md`). All
+    /// four go through `lenient`: a value of an unexpected JSON type
+    /// becomes `None` instead of turning the whole line Malformed and
+    /// losing its token counts.
+    #[serde(default, deserialize_with = "lenient")]
+    effort: Option<String>,
+    #[serde(rename = "requestedModel", default, deserialize_with = "lenient")]
+    requested_model: Option<String>,
+    #[serde(rename = "isSidechain", default, deserialize_with = "lenient")]
+    is_sidechain: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    entrypoint: Option<String>,
+
     message: AssistantMessage,
+}
+
+/// Deserialize an optional capture without letting a type surprise fail
+/// the line. `null`, a missing key (via `default`), and a value of the
+/// wrong type all yield `None`.
+fn lenient<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 #[derive(Debug, Deserialize)]
@@ -317,6 +342,20 @@ struct AssistantUsage {
 
     #[serde(default)]
     cache_creation: Option<CacheCreationBreakdown>,
+
+    /// v0.1.27 captures, lenient for the same reason as on the payload.
+    #[serde(default, deserialize_with = "lenient")]
+    speed: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    service_tier: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    output_tokens_details: Option<OutputTokensDetails>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OutputTokensDetails {
+    #[serde(default, deserialize_with = "lenient")]
+    thinking_tokens: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -352,6 +391,18 @@ pub fn parse_line(raw_line: &str, capture_raw: bool) -> ParseOutcome {
         JsonlLine::User(payload) => parse_user(*payload),
         JsonlLine::FileHistorySnapshot(payload) => parse_file_history_snapshot(*payload),
         JsonlLine::Other => ParseOutcome::Skip,
+    }
+}
+
+/// Extract only the v0.1.27 captures from a stored raw JSONL line. Used
+/// by the one-time backfill so historical rows get exactly what the
+/// live parser would have produced. `None` when the line is not a
+/// parseable assistant line.
+#[must_use]
+pub fn parse_captures(raw_line: &str) -> Option<EventCaptures> {
+    match parse_line(raw_line, false) {
+        ParseOutcome::Records(records) => records.event.map(|event| event.captures),
+        ParseOutcome::Skip | ParseOutcome::Malformed { .. } => None,
     }
 }
 
@@ -402,6 +453,19 @@ fn parse_assistant(
         parent_uuid: assistant.parent_uuid,
         git_branch: assistant.git_branch,
         raw: capture_raw.then(|| raw_line.to_owned()),
+        captures: EventCaptures {
+            effort: assistant.effort,
+            speed: assistant.message.usage.speed,
+            service_tier: assistant.message.usage.service_tier,
+            requested_model: assistant.requested_model,
+            thinking_tokens: assistant
+                .message
+                .usage
+                .output_tokens_details
+                .and_then(|details| details.thinking_tokens),
+            is_sidechain: assistant.is_sidechain,
+            entrypoint: assistant.entrypoint,
+        },
     };
 
     // Fall back to a content hash when the source did not give us a
@@ -560,6 +624,72 @@ mod tests {
     /// One realistic assistant line from the live data — token counts
     /// match the QTrial session inspected during Phase B kickoff.
     const ASSISTANT_LINE: &str = r#"{"parentUuid":"9a27c40f","isSidechain":false,"message":{"model":"claude-opus-4-7","id":"msg_01UwNt","type":"message","role":"assistant","content":[],"stop_reason":"tool_use","usage":{"input_tokens":6,"cache_creation_input_tokens":8837,"cache_read_input_tokens":16410,"output_tokens":136,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":8837},"service_tier":"standard"}},"requestId":"req_011CaFyK","type":"assistant","uuid":"db6baab1","timestamp":"2026-04-21T00:29:54.704Z","sessionId":"455218e7","cwd":"/Users/r/Dev/QTrial","version":"2.1.114","userType":"external","entrypoint":"claude-vscode","gitBranch":"main"}"#;
+
+    /// A current-shape assistant line (Claude Code 2.1.3xx): carries
+    /// every v0.1.27 capture.
+    const CAPTURES_LINE: &str = r#"{"parentUuid":"p1","isSidechain":true,"message":{"model":"claude-opus-5-5","content":[],"usage":{"input_tokens":3,"output_tokens":120,"output_tokens_details":{"thinking_tokens":80},"service_tier":"standard","speed":"fast","inference_geo":"global"}},"requestId":"req_caps","requestedModel":"claude-opus-5-5[1m]","type":"assistant","uuid":"u-caps","timestamp":"2026-12-01T10:00:00.000Z","effort":"xhigh","perTurnEffort":null,"entrypoint":"cli","sessionId":"s","cwd":"/p","version":"2.1.300"}"#;
+
+    fn event_of(line: &str) -> Event {
+        match parse_line(line, false) {
+            ParseOutcome::Records(records) => *records.event.expect("assistant line has an event"),
+            other => panic!("expected Records, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn captures_are_read_from_a_current_shape_line() {
+        let captures = event_of(CAPTURES_LINE).captures;
+        assert_eq!(captures.effort.as_deref(), Some("xhigh"));
+        assert_eq!(captures.speed.as_deref(), Some("fast"));
+        assert_eq!(captures.service_tier.as_deref(), Some("standard"));
+        assert_eq!(captures.requested_model.as_deref(), Some("claude-opus-5-5[1m]"));
+        assert_eq!(captures.thinking_tokens, Some(80));
+        assert_eq!(captures.is_sidechain, Some(true));
+        assert_eq!(captures.entrypoint.as_deref(), Some("cli"));
+        assert_eq!(parse_captures(CAPTURES_LINE), Some(captures));
+    }
+
+    #[test]
+    fn captures_absent_on_an_old_line_are_none_not_an_error() {
+        // The April 2026 fixture predates effort, speed, requestedModel
+        // and thinking tokens; it has the three fields that always
+        // existed.
+        let captures = event_of(ASSISTANT_LINE).captures;
+        assert_eq!(captures.effort, None);
+        assert_eq!(captures.speed, None);
+        assert_eq!(captures.requested_model, None);
+        assert_eq!(captures.thinking_tokens, None);
+        assert_eq!(captures.service_tier.as_deref(), Some("standard"));
+        assert_eq!(captures.is_sidechain, Some(false));
+        assert_eq!(captures.entrypoint.as_deref(), Some("claude-vscode"));
+    }
+
+    #[test]
+    fn a_retyped_or_null_capture_never_costs_the_event() {
+        // Every capture present with a type the parser does not expect,
+        // or null. The token counts must still land.
+        let line = r#"{"type":"assistant","timestamp":"2026-12-01T10:00:00.000Z","requestId":"req_odd","uuid":"u-odd","effort":{"level":"high"},"isSidechain":"yes","entrypoint":7,"requestedModel":null,"message":{"model":"claude-opus-5-5","usage":{"input_tokens":11,"output_tokens":22,"speed":null,"service_tier":["standard"],"output_tokens_details":{"thinking_tokens":"many"}}}}"#;
+        let event = event_of(line);
+        assert_eq!(event.input_tokens, 11);
+        assert_eq!(event.output_tokens, 22);
+        assert!(event.captures.is_empty());
+
+        let line = line.replace(r#""output_tokens_details":{"thinking_tokens":"many"}"#, r#""output_tokens_details":"none""#);
+        assert!(event_of(&line).captures.is_empty());
+    }
+
+    #[test]
+    fn captures_do_not_enter_the_content_hash() {
+        // Lines without a requestId dedupe on the content hash; the hash
+        // of a row ingested before v0.1.27 must match the same line
+        // re-ingested after, or rescans would duplicate it.
+        let without = r#"{"type":"assistant","timestamp":"2026-12-01T10:00:00.000Z","sessionId":"s","cwd":"/p","message":{"model":"m","usage":{"input_tokens":1,"output_tokens":2}}}"#;
+        let with = r#"{"type":"assistant","timestamp":"2026-12-01T10:00:00.000Z","sessionId":"s","cwd":"/p","effort":"high","isSidechain":true,"message":{"model":"m","usage":{"input_tokens":1,"output_tokens":2,"speed":"fast"}}}"#;
+        let (a, b) = (event_of(without), event_of(with));
+        assert!(a.content_hash.is_some());
+        assert_eq!(a.content_hash, b.content_hash);
+        assert_ne!(a.captures, b.captures);
+    }
 
     const USER_LINE: &str =
         r#"{"type":"user","timestamp":"2026-04-21T00:29:50.000Z","content":"hello"}"#;

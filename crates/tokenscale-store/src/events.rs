@@ -59,8 +59,10 @@ const INSERT_SQL: &str = "
         request_id, content_hash,
         session_id, project_id, workspace_id, api_key_id,
         uuid, parent_uuid, git_branch,
-        raw
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        raw,
+        effort, speed, service_tier, requested_model,
+        thinking_tokens, is_sidechain, entrypoint
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ";
 
 /// v0.1.16 pre-check: lookup by (source, uuid) and return the
@@ -144,6 +146,18 @@ pub async fn insert_events(database: &Database, events: &[Event]) -> Result<Inse
             .bind(event.parent_uuid.as_deref())
             .bind(event.git_branch.as_deref())
             .bind(event.raw.as_deref())
+            .bind(event.captures.effort.as_deref())
+            .bind(event.captures.speed.as_deref())
+            .bind(event.captures.service_tier.as_deref())
+            .bind(event.captures.requested_model.as_deref())
+            .bind(
+                event
+                    .captures
+                    .thinking_tokens
+                    .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)),
+            )
+            .bind(event.captures.is_sidechain)
+            .bind(event.captures.entrypoint.as_deref())
             .execute(&mut *transaction)
             .await?;
 

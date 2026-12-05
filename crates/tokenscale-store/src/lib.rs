@@ -18,6 +18,7 @@
 
 mod audit;
 mod billing;
+mod captures_backfill;
 mod commit_data;
 mod commit_extract;
 mod database;
@@ -30,6 +31,7 @@ mod impact_query;
 mod pricing_lookup;
 mod pricing_sync;
 mod queries;
+mod rate_limits;
 mod sessions_query;
 mod subscriptions;
 mod tool_data;
@@ -38,6 +40,10 @@ pub use audit::{audit_pricing_launch_dates, PricingLaunchDateAuditRow};
 pub use billing::{
     delete_billing_charges_by_source, insert_billing_charges, list_billing_charges_in_window,
     sum_billing_charges_in_window, BillingChargeInsertSummary, BillingChargeRow,
+};
+pub use captures_backfill::{
+    apply_captures_backfill, captures_backfill_cursor, fetch_captures_backfill_batch,
+    max_event_id,
 };
 pub use database::Database;
 pub use error::{Result, StoreError};
@@ -56,6 +62,9 @@ pub use queries::{
     list_projects_with_totals, recent_sessions, usage_by_model, DailyUsageBreakdownRow,
     DailyUsageFlatRow, Granularity, HealthSummary, ModelSummaryRow, ProjectSummaryRow,
     RecentSessionRow, UsageByModelRow, ALL_PROVIDERS,
+};
+pub use rate_limits::{
+    count_rate_limit_snapshots, insert_rate_limit_readings, latest_rate_limit_readings,
 };
 pub use sessions_query::{list_sessions_with_totals, SessionSummaryRow, DEFAULT_SESSION_LIMIT};
 pub use tool_data::{
@@ -103,6 +112,7 @@ mod tests {
             parent_uuid: None,
             git_branch: None,
             raw: None,
+            captures: tokenscale_core::EventCaptures::default(),
         }
     }
 

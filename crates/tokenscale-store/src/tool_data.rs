@@ -516,6 +516,7 @@ source_accessed_at = "2026-05-24"
             parent_uuid: None,
             git_branch: None,
             raw: None,
+            captures: tokenscale_core::EventCaptures::default(),
         };
         insert_events(&db, std::slice::from_ref(&event)).await.unwrap();
 

@@ -189,6 +189,7 @@ Notable fields:
 | `ingest.store_raw` | Persist the full JSONL payload. See Privacy above. | `true` |
 | `ingest.claude_code_roots` | List of directories to walk for Claude Code JSONL session logs. List multiple paths for multi-machine setups (see [Multi-machine setup](#multi-machine-setup) below). | `["~/.claude/projects"]` (auto-detected) |
 | `ingest.scan_interval_seconds` | How often `tokenscale serve` re-scans in the background. `0` disables auto-scan. | `60` |
+| `ingest.statusline_spool_dirs` | Extra status line spool directories to read, beyond this machine's own. See [Subscription utilization capture](#subscription-utilization-capture). | (unset) |
 | `storage.database_path` | Override the SQLite file location | (auto-detected) |
 | `server.bind` | Address the server binds to | `127.0.0.1:8787` |
 | `auth.mode` | `localhost` (no auth) or `network` (passkey required, Phase 3) | `localhost` |
@@ -237,6 +238,41 @@ Run `tokenscale scan` once to backfill, or just leave `tokenscale serve` running
 **Other sync tools** (Dropbox / OneDrive / iCloud Drive / `rsync` cron / etc.) work the same way — `claude_code_roots` doesn't care which tool put the files there. Syncthing is just the path with the fewest gotchas: no cloud account required, no rate limits, no eviction surprises, and it runs on every platform `tokenscale` does.
 
 > **Why not have `tokenscale` itself sync?** That's on the roadmap as a Phase 3 native agent mode (lightweight `tokenscale agent` on each machine, HTTP-posting to a central `tokenscale serve`). For v1, leaning on Syncthing or your sync tool of choice avoids re-inventing networking + auth + conflict resolution, and keeps the install surface minimal.
+
+## Subscription utilization capture
+
+Claude Code tells its status line command how much of your subscription's five-hour and seven-day windows you have used. That is the only place the numbers are available to local tools, so `tokenscale` captures them there. This is optional and only useful on a claude.ai Pro, Max, or Ultra subscription (or behind a gateway that sets a spend limit).
+
+Add to `~/.claude/settings.json`:
+
+```json
+{
+  "statusLine": { "type": "command", "command": "tokenscale statusline" }
+}
+```
+
+The status line then shows the model, Claude Code's session cost estimate, and each window with its reset time, for example `Fable 5.2 · $1.50 · 5h 24% to 17:08 · 7d 41% to Wed 02:28`. A trailing `FAST` appears while fast mode is on, because fast mode bills as metered usage outside the subscription.
+
+What it does on each run, in about 5 ms: rewrites one small per-session state file and, when a utilization value changed, appends one line to a spool file under `<data dir>/statusline/`. It never opens the database, and it always exits 0 so a problem on tokenscale's side cannot blank your status line. `tokenscale scan` and the `serve` auto-scan read the spool into the `rate_limit_snapshots` table.
+
+What it stores: percentages, reset times, the session id, model, project directory, effort level, fast-mode flag, Claude Code's own cost and duration figures for the session, and the machine's host name. No prompt or response content.
+
+Utilization is account-wide, but each machine only reports what its own sessions saw. To capture a second machine, have it write its spool somewhere that syncs to the machine holding the database, and list that synced path there:
+
+```jsonc
+// second machine, ~/.claude/settings.json
+{ "statusLine": { "type": "command", "command": "tokenscale statusline --spool-dir ~/Sync/tokenscale-statusline" } }
+```
+
+```toml
+# database machine, ~/.config/tokenscale/config.toml
+[ingest]
+statusline_spool_dirs = ["~/.claude-synced/laptop/tokenscale-statusline"]
+```
+
+Spool file names include the host name, so two machines never write the same file. Usage on claude.ai chat or on a machine without the status line still moves the percentages; it simply shows up as movement with no local events behind it.
+
+If you already have a status line command, keep it: have your script pipe its stdin through `tokenscale statusline >/dev/null` as well, and print what you like.
 
 ## Building from source
 

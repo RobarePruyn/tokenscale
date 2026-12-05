@@ -28,6 +28,8 @@ serde.workspace              = true
 toml.workspace               = true
 figment.workspace            = true
 directories.workspace        = true
+chrono.workspace             = true
+whoami.workspace             = true
 
 tokenscale-core.workspace      = true
 tokenscale-ingest-cc.workspace = true

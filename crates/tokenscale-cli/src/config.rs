@@ -94,6 +94,14 @@ pub struct IngestConfig {
     /// auto-scan entirely (the user is responsible for running
     /// `tokenscale scan` themselves).
     pub scan_interval_seconds: u64,
+
+    /// Extra directories to read status line spool files from, beyond
+    /// this machine's own (`<data dir>/statusline`, always read). List a
+    /// synced copy of another machine's spool here so its utilization
+    /// snapshots land in this database; spool file names carry the host
+    /// name, so directories from different machines never collide.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub statusline_spool_dirs: Option<Vec<PathBuf>>,
 }
 
 impl Default for IngestConfig {
@@ -103,6 +111,7 @@ impl Default for IngestConfig {
             claude_code_root: None,
             claude_code_roots: None,
             scan_interval_seconds: 60,
+            statusline_spool_dirs: None,
         }
     }
 }
@@ -250,6 +259,20 @@ impl Config {
         raw.into_iter().map(expand_tilde).collect()
     }
 
+    /// Every status line spool directory scan should read: this
+    /// machine's own first, then any configured extras (tilde-expanded,
+    /// duplicates dropped).
+    pub fn effective_statusline_spool_dirs(&self) -> Result<Vec<PathBuf>> {
+        let mut dirs = vec![default_statusline_spool_dir()?];
+        for extra in self.ingest.statusline_spool_dirs.iter().flatten() {
+            let expanded = expand_tilde(extra.clone())?;
+            if !dirs.contains(&expanded) {
+                dirs.push(expanded);
+            }
+        }
+        Ok(dirs)
+    }
+
     /// Resolved database path: the configured override, or the platform
     /// default under the user's data directory.
     pub fn effective_database_path(&self) -> Result<PathBuf> {
@@ -306,6 +329,13 @@ fn expand_tilde(path: PathBuf) -> Result<PathBuf> {
         return home_directory();
     }
     Ok(path)
+}
+
+/// Where `tokenscale statusline` writes on this machine unless told
+/// otherwise with `--spool-dir`. Resolved without reading the config
+/// file, so the status line command never depends on config parsing.
+pub fn default_statusline_spool_dir() -> Result<PathBuf> {
+    Ok(default_data_directory()?.join("statusline"))
 }
 
 fn default_data_directory() -> Result<PathBuf> {
@@ -401,6 +431,23 @@ claude_code_roots = ["~/.claude/projects", "~/.claude-synced/laptop/projects"]
                 "leading ~ should be replaced, got {root:?}",
             );
         }
+    }
+
+    #[test]
+    fn statusline_spool_dirs_start_with_the_local_default_and_drop_duplicates() {
+        let local = default_statusline_spool_dir().unwrap();
+        let config: Config = toml::from_str(&format!(
+            "[ingest]\nstatusline_spool_dirs = [\"/synced/laptop/statusline\", {local:?}]\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            config.effective_statusline_spool_dirs().unwrap(),
+            vec![local.clone(), PathBuf::from("/synced/laptop/statusline")]
+        );
+        assert_eq!(
+            Config::default().effective_statusline_spool_dirs().unwrap(),
+            vec![local]
+        );
     }
 
     #[test]

@@ -30,6 +30,7 @@ mod event;
 pub mod factors;
 pub mod impact;
 pub mod pricing;
+pub mod rate_limit;
 pub mod tool_data;
 
 pub use billable::BillableMultipliers;
@@ -39,7 +40,7 @@ pub use billing::{
 pub use commit::{RecoverySource, SessionCommit};
 pub use cwd::resolve_to_git_toplevel;
 pub use error::{CoreError, Result};
-pub use event::{Event, SourceKind};
+pub use event::{Event, EventCaptures, SourceKind};
 pub use factors::{
     EnvironmentalFactorsFile, FactorDefaults, GridFactors, ModelFactors, ProviderFactors,
 };
@@ -48,6 +49,7 @@ pub use impact::{
     FactorsProvenance, ImpactInputs,
 };
 pub use pricing::{ModelPricing, PricingFile, ProviderPricing};
+pub use rate_limit::RateLimitReading;
 pub use tool_data::{FileSnapshot, ToolResult, ToolUse};
 
 #[cfg(test)]
@@ -77,6 +79,7 @@ mod tests {
             parent_uuid: None,
             git_branch: None,
             raw: None,
+            captures: crate::EventCaptures::default(),
         }
     }
 

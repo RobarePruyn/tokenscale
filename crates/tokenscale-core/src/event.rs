@@ -87,6 +87,59 @@ pub struct Event {
     /// for re-deriving fields the parser missed; trades disk for diagnostics.
     /// See README "Privacy" for the data-sensitivity discussion.
     pub raw: Option<String>,
+
+    /// Request metadata Claude Code records beside the usage numbers
+    /// (v0.1.27). Flattened so the serialized shape stays one flat
+    /// object, matching the `events` columns.
+    #[serde(default, flatten)]
+    pub captures: EventCaptures,
+}
+
+/// Per-request metadata captured from Claude Code JSONL (v0.1.27, D3 of
+/// `docs/roadmap-budget-connector.md`). Every field is optional: older
+/// Claude Code versions did not write them, other ingest sources never
+/// will, and a value of an unexpected JSON type is dropped to `None`
+/// rather than failing the line.
+///
+/// None of these fields takes part in dedupe or in the content hash.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventCaptures {
+    /// Session reasoning effort at call time: `low`, `medium`, `high`,
+    /// `xhigh`, or `max`.
+    pub effort: Option<String>,
+
+    /// `message.usage.speed`: `standard` or `fast`. Fast-mode requests
+    /// bill as metered usage outside a subscription, so this separates
+    /// subscription-covered traffic from pay-as-you-go spend.
+    pub speed: Option<String>,
+
+    /// `message.usage.service_tier` as the API reported it.
+    pub service_tier: Option<String>,
+
+    /// The model the client asked for, including any context-window
+    /// suffix such as `claude-opus-5-5[1m]`. `model` holds what served.
+    pub requested_model: Option<String>,
+
+    /// `message.usage.output_tokens_details.thinking_tokens`. A subset
+    /// of `output_tokens`, not an addition to it.
+    pub thinking_tokens: Option<u64>,
+
+    /// True for subagent (sidechain) traffic, where the calling thread
+    /// had a model choice.
+    pub is_sidechain: Option<bool>,
+
+    /// Client surface: `cli`, `claude-vscode`, `sdk-cli`,
+    /// `claude-desktop`.
+    pub entrypoint: Option<String>,
+}
+
+impl EventCaptures {
+    /// True when no field was captured. The backfill skips such rows so
+    /// it does not rewrite a row to store nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl Event {

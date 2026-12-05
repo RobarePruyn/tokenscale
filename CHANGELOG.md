@@ -6,6 +6,21 @@ Newest releases on top. Unreleased changes accumulate under `## Unreleased`.
 
 ---
 
+## v0.1.27, 2026-12-05
+
+**Budget connector, phase 1: capture.** First of four phases in `docs/roadmap-budget-connector.md` (D1 through D3 signed off 2026-12-05). This release only collects; nothing in the dashboard or API changes yet. It ships first because the later phases (the MCP connector, calibration, forecasting) need weeks of the data it starts recording.
+
+- **`tokenscale statusline`**: a Claude Code status line command that records subscription utilization, the five-hour and seven-day windows with their reset times, which Claude Code exposes nowhere else. It writes to a local JSONL spool, never opens the database, always exits 0, and runs in about 5 ms. It prints the model, session cost, both windows, and a `FAST` marker while fast mode is on. Setup is one line in `~/.claude/settings.json`; see "Subscription utilization capture" in the README.
+- **`rate_limit_snapshots` table**, filled from the spool by `scan` and the `serve` auto-scan. One row per window per observation, with host and session, because utilization is account-wide while each machine reports only what its own sessions saw. `[ingest].statusline_spool_dirs` reads a second machine's synced spool.
+- **Seven new `events` columns** from fields Claude Code already writes to its transcripts: `effort`, `speed` (`fast` marks metered fast-mode traffic), `service_tier`, `requested_model`, `thinking_tokens`, `is_sidechain` (subagent traffic), `entrypoint`. A field of an unexpected JSON type becomes NULL instead of failing the line.
+- **`tokenscale backfill captures`** fills those columns for events ingested before this release, from each event's stored raw payload. Run it once after upgrading. It is resumable and a no-op when complete. It is a separate command, not part of the migration, because it rewrites every event row. Databases ingested with `store_raw = false` have no payload to read; `tokenscale scan --rebuild` is the elective path there.
+
+**Schema: forward-only.** Migration `20261205000001_budget_capture` is additive (seven nullable columns, one new table), changes no existing value, and has no down migration. A v0.1.26 or older binary refuses to open a migrated database (exit code 3). Back up first if you may need to go back. A config file that sets `statusline_spool_dirs` is also rejected by older binaries, which do not know the key.
+
+**Release gate (real-database smoke, on a copy):** migration applied in under a second on a 2.3 GB database; backfill filled 132,101 events in 21 seconds with token totals unchanged and `quick_check` ok; an independent row-by-row comparison of every backfilled and live-parsed row against its raw payload found zero mismatches; a full rescan of 3,701 transcripts accounted for the same line count as v0.1.26 with zero malformed lines.
+
+---
+
 ## v0.1.26, 2026-11-13
 
 **Fable 5.2 and Mythos 5.2** (launched 2026-11-09; 8 / 40 USD per MTok, cache reads 0.025x) added to `pricing.toml` (1.4 to 1.5) and `environmental-factors.toml` (0.7 to 0.8), tracked by the drift detector, snapshot and fixture re-captured. Factor rows held flat versus the 5.1 flagships: the 20% price cut came with a speed claim, not a cost-to-run statement, so the Opus 5.5 precedent does not apply. Launch date from the deprecations page's launch-plus-one-year commitment, corroborated by press; no first-party post was indexed yet. Requested by the model-eval integration, whose phase-2c calibration moves to Fable 5.2.

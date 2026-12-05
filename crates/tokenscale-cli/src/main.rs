@@ -10,6 +10,10 @@
 //! - `tokenscale init`            — create the config file and the database.
 //! - `tokenscale scan`            — ingest Claude Code JSONL session logs.
 //! - `tokenscale serve`           — start the local HTTP server (Phase 1 next step).
+//! - `tokenscale statusline`      — Claude Code status line command; records
+//!   subscription utilization snapshots (v0.1.27).
+//! - `tokenscale backfill captures` — fill v0.1.27 event columns from stored
+//!   raw payloads.
 //! - `tokenscale factors update`  — Phase 3 — reserved no-op.
 //! - `tokenscale factors publish` — Phase 3 — reserved no-op.
 
@@ -21,7 +25,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokenscale_core::{EnvironmentalFactorsFile, PricingFile};
-use tokenscale_ingest_cc::{run_scan_multi, ScanSummary};
+use tokenscale_ingest_cc::statusline::{
+    ingest_statusline_spool, record_snapshot, render_status_line, StatuslineSnapshot,
+};
+use tokenscale_ingest_cc::{
+    backfill_captures, run_scan_multi, ScanSummary, DEFAULT_BACKFILL_BATCH_SIZE,
+};
 use tokenscale_server::{serve, AppState};
 use tokenscale_store::{
     audit_pricing_launch_dates, clear_file_state_for_source, delete_events_for_source,
@@ -103,6 +112,31 @@ enum TopLevelCommand {
         bind: Option<String>,
     },
 
+    /// Claude Code status line command. Reads the status line JSON on
+    /// stdin, records subscription utilization (five-hour and seven-day
+    /// windows) to a local spool that `scan` ingests, and prints one
+    /// line: model, session cost, each window with its reset time.
+    /// Never opens the database and always exits 0.
+    ///
+    /// Configure in ~/.claude/settings.json:
+    /// {"statusLine": {"type": "command", "command": "tokenscale statusline"}}
+    Statusline {
+        /// Directory to write the spool to. Defaults to
+        /// `<data dir>/statusline`. Point this somewhere that syncs to
+        /// the machine holding the database to capture a second machine,
+        /// and list that synced path under `[ingest].statusline_spool_dirs`
+        /// there.
+        #[arg(long)]
+        spool_dir: Option<PathBuf>,
+    },
+
+    /// One-time data backfills that a schema migration deliberately
+    /// leaves to the operator.
+    Backfill {
+        #[command(subcommand)]
+        action: BackfillAction,
+    },
+
     /// Manage the environmental-factor model. Reserved — Phase 3 surface.
     Factors {
         #[command(subcommand)]
@@ -132,6 +166,19 @@ enum AuditAction {
 
 #[derive(Subcommand, Debug)]
 #[command(rename_all = "kebab-case")]
+enum BackfillAction {
+    /// Fill the v0.1.27 event columns (effort, speed, service tier,
+    /// requested model, thinking tokens, sidechain flag, entrypoint)
+    /// for events ingested before v0.1.27, from each event's stored raw
+    /// payload. Rewrites every such row, so expect minutes on a
+    /// multi-gigabyte database. Resumable, and a no-op once complete.
+    /// Needs `store_raw = true` at original ingest; otherwise use
+    /// `tokenscale scan --rebuild`.
+    Captures,
+}
+
+#[derive(Subcommand, Debug)]
+#[command(rename_all = "kebab-case")]
 enum FactorsAction {
     /// Pull the upstream factor model from the public Git repo.
     /// Phase 3 — not yet implemented.
@@ -144,8 +191,17 @@ enum FactorsAction {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    initialize_tracing();
     let arguments = CommandLineArguments::parse();
+
+    // The status line command owns stdout (Claude Code displays whatever
+    // it prints) and must not fail, so it runs before tracing is set up
+    // and before any config or database work.
+    if let TopLevelCommand::Statusline { spool_dir } = &arguments.command {
+        command_statusline(spool_dir.as_deref());
+        return Ok(());
+    }
+
+    initialize_tracing();
     let config_path = resolve_config_path(arguments.config.as_deref())?;
 
     match arguments.command {
@@ -165,6 +221,10 @@ async fn main() -> Result<()> {
             command_scan(&config_path, mode).await
         }
         TopLevelCommand::Serve { bind } => command_serve(&config_path, bind).await,
+        TopLevelCommand::Statusline { .. } => unreachable!("handled before tracing setup"),
+        TopLevelCommand::Backfill { action } => match action {
+            BackfillAction::Captures => command_backfill_captures(&config_path).await,
+        },
         TopLevelCommand::Factors { action } => match action {
             FactorsAction::Update | FactorsAction::Publish => {
                 println!("Phase 3 — not yet implemented");
@@ -370,6 +430,7 @@ async fn command_serve(config_path: &std::path::Path, bind_override: Option<Stri
     let scan_handle = spawn_auto_scan_loop(
         database.clone(),
         config.effective_claude_code_roots()?,
+        config.effective_statusline_spool_dirs()?,
         config.ingest.store_raw,
         config.ingest.scan_interval_seconds,
     );
@@ -442,6 +503,7 @@ async fn command_serve(config_path: &std::path::Path, bind_override: Option<Stri
 fn spawn_auto_scan_loop(
     database: Database,
     claude_code_roots: Vec<std::path::PathBuf>,
+    statusline_spool_dirs: Vec<std::path::PathBuf>,
     capture_raw_payloads: bool,
     interval_seconds: u64,
 ) -> Option<tokio::task::JoinHandle<()>> {
@@ -466,6 +528,17 @@ fn spawn_auto_scan_loop(
                 }
                 Err(error) => {
                     warn!(?error, "auto-scan failed; will retry on next interval");
+                }
+            }
+            // Status line spool: independent of the transcript scan, so a
+            // failure in either does not starve the other.
+            match ingest_statusline_spool(&database, &statusline_spool_dirs).await {
+                Ok(spool) if spool.readings_inserted > 0 => {
+                    info!(?spool, "auto-scan ingested status line snapshots");
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    warn!(?error, "status line spool ingest failed; will retry on next interval");
                 }
             }
         }
@@ -502,6 +575,10 @@ store_raw = true
 #   \"~/.claude/projects\",
 #   \"~/SyncedCode/laptop/.claude/projects\",
 # ]
+# Extra status line spool directories to read, beyond this machine's own.
+# Use when another machine runs `tokenscale statusline --spool-dir <synced
+# path>` and that path syncs here.
+# statusline_spool_dirs = [\"~/SyncedCode/laptop/tokenscale-statusline\"]
 # How often `tokenscale serve` re-runs an incremental scan in the background,
 # in seconds. The first scan runs at startup; the interval governs subsequent
 # runs. Set to 0 to disable auto-scan and run `tokenscale scan` manually.
@@ -650,6 +727,104 @@ async fn command_scan(config_path: &std::path::Path, mode: ScanMode) -> Result<(
         summary.lines_skipped,
         summary.lines_malformed
     );
+
+    let spool_dirs = config.effective_statusline_spool_dirs()?;
+    let spool = ingest_statusline_spool(&database, &spool_dirs)
+        .await
+        .context("ingesting status line spool")?;
+    if spool.files_seen > 0 {
+        println!(
+            "Status line spool: {} file(s) seen, {} parsed. {} new utilization reading(s), {} unreadable line(s).",
+            spool.files_seen, spool.files_parsed, spool.readings_inserted, spool.lines_malformed
+        );
+    }
+    Ok(())
+}
+
+/// Implementation of `tokenscale statusline`.
+///
+/// Contract with Claude Code: print the line, exit 0, be quick. Any
+/// failure to record degrades to still printing a line; nothing here
+/// returns an error or writes to stdout other than the line itself.
+fn command_statusline(spool_dir_override: Option<&std::path::Path>) {
+    use std::io::Read;
+
+    let mut input = String::new();
+    if std::io::stdin().read_to_string(&mut input).is_err() {
+        println!("tokenscale");
+        return;
+    }
+
+    // First DNS label only. macOS reports `name.local` on one network and
+    // a fully qualified name on another; the first label is the part
+    // that stays put, and it is what names the spool file.
+    let host = whoami::fallible::hostname()
+        .ok()
+        .and_then(|name| name.split('.').next().map(str::to_lowercase))
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| "unknown-host".to_owned());
+
+    let Some(snapshot) =
+        StatuslineSnapshot::from_claude_code_json(&input, &host, chrono::Utc::now())
+    else {
+        println!("tokenscale");
+        return;
+    };
+
+    let spool_dir = spool_dir_override
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| config::default_statusline_spool_dir().ok());
+    if let Some(spool_dir) = spool_dir {
+        if let Err(error) = record_snapshot(&spool_dir, &snapshot) {
+            // stderr is not shown in the status line; it is there for
+            // someone running the command by hand to see why nothing
+            // is being recorded.
+            eprintln!(
+                "tokenscale statusline: could not record snapshot in {}: {error}",
+                spool_dir.display()
+            );
+        }
+    }
+
+    println!("{}", render_status_line(&snapshot, &chrono::Local));
+}
+
+/// Implementation of `tokenscale backfill captures`.
+async fn command_backfill_captures(config_path: &std::path::Path) -> Result<()> {
+    let config = Config::load_or_default(config_path)?;
+    let database_path = config.effective_database_path()?;
+    let database = open_database_or_refuse(&database_path).await?;
+
+    println!(
+        "Backfilling event captures from stored raw payloads in {} ...",
+        database_path.display()
+    );
+    let started = std::time::Instant::now();
+    let mut last_report = std::time::Instant::now();
+    let summary = backfill_captures(&database, DEFAULT_BACKFILL_BATCH_SIZE, |progress| {
+        if last_report.elapsed() >= std::time::Duration::from_secs(5) {
+            println!(
+                "  through event id {}: {} examined, {} updated",
+                progress.through_id, progress.rows_examined, progress.rows_updated
+            );
+            last_report = std::time::Instant::now();
+        }
+    })
+    .await
+    .context("backfilling event captures")?;
+
+    if summary.rows_examined == 0 {
+        println!("Nothing to backfill: every event with a stored payload already has its captures.");
+    } else {
+        println!(
+            "Backfill complete in {:.1}s: {} event(s) examined, {} updated, {} had no capture fields (older Claude Code versions). Through event id {}.",
+            started.elapsed().as_secs_f64(),
+            summary.rows_examined,
+            summary.rows_updated,
+            summary.rows_without_captures,
+            summary.through_id
+        );
+    }
     Ok(())
 }
 

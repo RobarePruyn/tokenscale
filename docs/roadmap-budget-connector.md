@@ -1,0 +1,245 @@
+# Budget connector: real-time usage, cost, and subscription utilization for Claude Code threads
+
+**Status**: SIGNED OFF 2026-12-05. D1 through D3 ("ready for phase 1") are built as v0.1.27; build findings in section 8. D4 through D11 signed off as recommended ("all four items are approved"), with D12 added and signed off the same day. Phase 2 is next.
+
+**Trigger**: maintainer question of 2026-12-05: how far is tokenscale from giving a running Claude Code thread real-time usage and cost, so it can make informed choices about models and tasks against weekly and monthly subscription utilization, and forecast likely cost and time for a task. Proposed form: an MCP-style connector.
+
+**Companions**: `docs/spec-engineering-cost-service.md` (the signed-off service spec; this feature is a local-agent capability and does not change its section 8 sequence, see D11), `docs/roadmap-1b-ii-parser-captures.md` (precedent for adding parser captures), `docs/cost-methodology.md` (list-price cost definition used throughout).
+
+**Short answer**: cost is close, utilization needs one new capture path, forecasting is the real work. Four phases, the first of which should ship early because the later ones need the data it collects.
+
+## 1. Empirical baseline
+
+### 1.1 What Claude Code exposes (documentation fetched 2026-12-05)
+
+| Surface | What it carries | Limits | Source |
+|---|---|---|---|
+| Status line stdin JSON | `rate_limits.five_hour` and `rate_limits.seven_day`, each with `used_percentage` (0 to 100) and `resets_at` (epoch seconds); `session_id`; `model`; `fast_mode`; `effort.level`; `cost.total_cost_usd`; `cost.total_duration_ms` (accumulates across resumes, excludes time the session is not running); `context_window.*` | Subscribers only; present only after the first API response; each window can be absent; a window is dropped once its reset passes; behind a gateway `rate_limits.spend_limit` appears instead | code.claude.com/docs/en/statusline.md |
+| Hooks input | `session_id`, `transcript_path`, `cwd`, `effort`, `permission_mode` | No rate-limit data, no cost data; `model` only on `SessionStart` and not always | code.claude.com/docs/en/hooks.md |
+| Hooks output | `hookSpecificOutput.additionalContext` on `SessionStart`, `UserPromptSubmit`, `PreToolUse`, and others; 10,000 character cap | Cannot set the session model; `PreModelSwitch` can only gate a requested switch | same |
+| OpenTelemetry | cost and token metrics | Nothing about subscription limits | code.claude.com/docs/en/monitoring-usage.md |
+| Out-of-session utilization API | none documented | `/usage` draws on an internal endpoint with no documented URL, auth, or schema; not a foundation | code.claude.com/docs/en/costs.md |
+| MCP server environment | `CLAUDE_PROJECT_DIR` | No session id, cwd, or model on tool calls | code.claude.com/docs/en/mcp.md |
+| Subagent model selection | Agent tool `model` parameter (aliases), then the agent definition, then `CLAUDE_CODE_SUBAGENT_MODEL`, then the parent's model | Chosen by the thread itself, not by a hook or MCP server | code.claude.com/docs/en/sub-agents.md |
+
+The status line command runs once at session start and after each assistant message, debounced at 300 ms, and an in-flight run is cancelled when a newer update arrives. That sets the capture design: quick, and safe to kill at any point.
+
+Consequences. The status line is the only utilization source, it reports percentages and not allowances, and it only reports while a session is open. The connector can inform and recommend; it cannot switch the session model. The thread can act on a recommendation only for subagents.
+
+### 1.2 What the maintainer's history shows (production database, read-only, 90 days to 2026-12-05)
+
+| Measure | Value |
+|---|---|
+| Sessions | 220 |
+| List-price cost, total | 15,791 USD |
+| Session cost p10 / p50 / p90 / p99 | 0.56 / 5.12 / 82.94 / 1,457.76 USD |
+| Share of cost in the top 10 percent of sessions | 90 percent |
+| Session wall-clock p50 / p90 | 6.6 minutes / 20.9 days |
+| Sessions using more than one model | 33 |
+| Weekly list-price cost, last nine ISO weeks | 658 to 2,753 USD |
+
+By dominant model: Fable 5.1 66 sessions (p50 14.57, p90 145.99 USD), Opus 5.5 113 sessions (p50 3.24, p90 15.94), Fable 5.2 26 sessions (p50 5.12, p90 208.37).
+
+Three findings shape the design.
+
+1. Cost is extremely heavy-tailed. A median-based forecast would be wrong where it matters; any estimate must be a range with an explicit upper band, and the valuable signal is "is this likely to be one of the expensive ones".
+2. Wall-clock session duration is unusable. Sessions are resumed across days, so first-to-last timestamp measures calendar span. Timeline forecasting needs an active-time measure derived from inter-event gaps (D9).
+3. Week-to-week cost varies about fourfold, so a weekly budget projection from a trailing average will be loose. Burn rate inside the current window is a better short-horizon signal than history.
+
+### 1.3 Transcript fields present and not captured
+
+Sampled from the newest raw event: `effort`, `perTurnEffort`, `message.usage.speed`, `message.usage.service_tier`, `requestedModel`, `message.usage.output_tokens_details.thinking_tokens`, `isSidechain`, `entrypoint`, `message.usage.server_tool_use.*`.
+
+`speed` matters most. Fast mode bills as pay-as-you-go outside the subscription, so without it the connector cannot separate subscription-covered usage from metered spend. `effort` and `isSidechain` are the natural forecast features: same project and model at a different effort level is a different cost distribution, and subagent traffic is where the thread has a model choice.
+
+### 1.4 Current tokenscale and local configuration
+
+- Ingest runs on `scan` or on the `serve` auto-scan interval; `serve` is on-demand by policy, so nothing is continuously fresh.
+- `subscriptions` table exists and is empty; no table holds utilization.
+- No `/api/v1` route returns a single session's running cost keyed for a live caller.
+- `~/.claude/settings.json` has no `statusLine`, has `SessionStart` and `Notification` hooks, and registers no MCP servers. Nothing to coexist with on the status line.
+- The maintainer's config already scans two transcript roots: this machine's and a synced copy of the laptop's. Laptop events are therefore in this database. Laptop utilization snapshots are not, until the laptop runs the status line command into a synced spool (D1).
+
+### 1.5 Operating policy the connector serves (maintainer, 2026-12-05)
+
+Mediacast agentic coding runs on subscriptions. Metered API spend is allowed when necessary for a mission-critical sprint, or for work responding to a security issue, a critical sales item, or a customer failure. Otherwise work is meant to progress as forecast, minimizing expense where possible unless the expense is offset by explicit booked revenue.
+
+What that means for the design:
+
+- The default objective is to stay inside the subscription windows using the least expensive model that meets the task. Subscription calibration (D8) therefore keeps its place ahead of gateway spend limits.
+- When a window is projected to run out, the advice is to downshift or defer, not to switch to metered spend, unless the work falls in one of the four exception categories or is revenue-offset.
+- "Progress as forecast" makes the forecast the baseline that actual usage is judged against, so D9 is a requirement of the policy and not an optional refinement.
+- Metered spend is the exception and should be attributable to its reason. How an exception is declared and recorded is an open question (section 5); it is also a new attribution dimension for the service spec.
+
+## 2. Shape of the solution
+
+Three small parts, each useful alone.
+
+1. **Capture.** A status line command records utilization snapshots as Claude Code reports them.
+2. **Connector.** `tokenscale mcp`, a stdio MCP server in the existing binary, answers questions about budget, cost, and (later) estimates.
+3. **Nudge.** A prompt hook injects a one-line budget notice when a threshold is crossed, so the thread learns of pressure without having to ask.
+
+Flow: status line writes snapshots to a spool; scan ingests the spool with the transcripts; the connector reads the database (after a cheap incremental scan) and the latest spool entry.
+
+## 3. Decisions
+
+### D1. Capture path
+
+Options: (a) a shell script as the status line command writing a file; (b) a `tokenscale statusline` subcommand that reads the stdin JSON, appends a snapshot, and prints the status line text.
+
+**Recommendation: (b), writing to an append-only JSONL spool plus a `latest.json`, never to the database directly.** The status line runs frequently and must return in milliseconds; the production database is 2.3 GB and a writer there would contend with scans. Append only when a value changed. The subcommand prints a compact line (model, session cost, both windows) so the status line earns its place on screen.
+
+### D2. Storage
+
+New table `rate_limit_snapshots` (`observed_at`, `session_id`, `window`, `used_pct`, `resets_at`, `model`, `reported_session_cost_usd`, `cc_version`, `host`), ingested from the spool by scan, unique on (`observed_at`, `session_id`, `window`).
+
+**Recommendation: as above.** Forward-only, additive migration; no existing row changes. Stated here, and to be stated in the migration header and CHANGELOG. `host` is included because utilization is account-wide while snapshots are per machine (see D8).
+
+As built: the column is named `limit_window` (`window` is an SQL keyword), and the row also carries `project_dir`, `fast_mode`, `effort`, the session's reported duration and API duration, and the three gateway spend-limit fields. All come free in the same status line document and are what calibration (D8) and forecasting (D9) will join on.
+
+### D3. Parser captures
+
+Add event columns `effort`, `speed`, `service_tier`, `requested_model`, `thinking_tokens`, `is_sidechain`, `entrypoint`.
+
+**Recommendation: add all seven in one migration, nullable, populated going forward and backfilled by rescan from the transcripts.** (Backfill mechanism changed during the build; see section 8.1.) Forward-only, additive. `service_tier` was already identified as missing in the service spec, so this closes that gap too. Real-database smoke is a release gate.
+
+### D4. Connector form
+
+Options: (a) stdio MCP server as a CLI subcommand; (b) HTTP MCP endpoint on `serve`.
+
+**Recommendation: (a).** Claude Code starts and stops it with the session, which matches the on-demand posture; (b) would require `serve` to be running. The server opens the database read-only except for one bounded incremental scan per call, rate-limited to a floor interval, so answers are current without a daemon.
+
+### D5. Tool surface
+
+Keep it to five tools with compact responses, each carrying `as_of` and a staleness flag.
+
+| Tool | Returns | Phase |
+|---|---|---|
+| `budget_status` | both windows: used percent, time to reset, burn rate, projected percent at reset, confidence | 2 |
+| `session_cost` | running list-price cost, tokens by model, subagent share, metered (fast) share | 2 |
+| `usage_summary` | cost and tokens by model or project over a period | 2 |
+| `model_rates` | current price rows and relative cost of the model aliases | 2 |
+| `estimate_task` | cost and active-time range for a described task, with the analog sessions it used | 4 |
+
+**Recommendation: as above; no write tools.**
+
+### D6. Session identity
+
+The MCP server is not told which session is calling. Options: (a) infer from the newest snapshot for `CLAUDE_PROJECT_DIR`; (b) have a hook inject the session id into context so the thread passes it as a tool argument; (c) both.
+
+**Recommendation: (c), with the argument authoritative and inference as the fallback.** Inference alone is wrong when two sessions share a project directory, which worktrees make common here.
+
+### D7. Nudge hook
+
+Options: (a) inject budget state on every prompt; (b) inject only when a threshold is crossed; (c) no hook, tools only.
+
+**Recommendation: (b).** Thresholds: a window above 70 percent, or projected to exhaust before reset, or a session past a configurable cost. Every-prompt injection taxes context on the sessions that need it least. The hook also supplies the session id for D6 once per session.
+
+### D8. Calibration from percent to cost
+
+Anthropic reports percentages only. Joining snapshot deltas to the list-price cost of events between them yields an empirical cost per percentage point, per window, per model family.
+
+**Recommendation: build it, with two guards.** First, utilization is account-wide: it includes claude.ai chat and any machine whose transcripts are not synced here, which this database does not see. (The laptop's transcripts are synced here, so its usage is visible once its events arrive; see 1.4.) Deltas with no matching local events are attributed to "elsewhere", not smeared into the rate. Second, no cost-denominated projection is exposed until three weeks of snapshots exist; until then `budget_status` reports percent and burn rate only. Whether metered fast-mode traffic moves the windows is an open question to settle from the data (section 5).
+
+### D9. Forecasting method
+
+**Recommendation: analog estimation with ranges, gated on a backtest.** Define active time as the sum of inter-event gaps under five minutes. For sessions observed from v0.1.27 on, Claude Code's own `cost.total_duration_ms` is recorded with each snapshot and is a direct active-time measure; the gap-based definition remains necessary for history and as a cross-check. Estimate from prior sessions matched on project, dominant model, and effort; return p50 and p90 with the sample size, and decline when the sample is under a minimum. Before exposing the tool, backtest on the existing history and record the hit rate of the p90 band in this doc. Given the tail in 1.2, the tool's main job is flagging likely-expensive work, not point prediction. Task-kind labels do not exist; classifying sessions by tool-use mix is a candidate feature, deferred until the backtest shows it is needed. Model-eval's per-model results are a secondary input for cross-model ratios.
+
+### D10. Posture
+
+**Recommendation: advisory only.** The connector recommends a subagent model alias and effort and states what the main model is costing; it never attempts to switch anything. When Steward tier rows exist, recommendations stay inside the tier policy.
+
+### D11. Relationship to the service spec
+
+**Recommendation: ship as a local feature on SQLite, independent of spec section 8, and do not push snapshots to the service by default.** Utilization of a personal subscription is per-person data; the service spec's budgets concern metered spend. Revisit when the agent push exists. The D3 columns do belong in the service row shape and should be added to the spec when this is signed off.
+
+### D12. Backend-agnostic tool contract, with policy in the answer
+
+Added 2026-12-05 after the maintainer asked whether this work will serve coordination of agentic coding at Mediacast. As first scoped, the connector was a personal tool over one machine's SQLite file and would have needed rewriting for a team.
+
+**Decision (signed off 2026-12-05, "agreed on the scope change"):** the connector's tools are defined against a data-source interface, not against SQLite. Phase 2 ships one implementation, the local database. The service's `/api/v2` becomes a second implementation when it exists, with no change to tool names, arguments, or response shapes. Responses that name a model also carry its Steward tier when tier rows are available, and `budget_status` states which regime applies (subscription window or metered spend) so an agent's reasoning follows the policy in 1.5 without knowing where the numbers came from.
+
+## 4. Phasing
+
+| Phase | Content | Release shape |
+|---|---|---|
+| 1 | D1, D2, D3: capture, storage, parser columns | One release, schema-touching, real-database smoke gate. Ships first to start the data clock. |
+| 2 | D4, D5 (four tools), D6, D7 | One release; setup documented for `settings.json` |
+| 3 | D8 calibration; cost-denominated `budget_status` | After three weeks of snapshots |
+| 4 | D9 backtest, then `estimate_task` | After the backtest result is recorded here |
+
+## 5. To verify before or during build
+
+- Status line invocation frequency and a measured runtime for the subcommand on this machine.
+- That `rate_limits` is present for the plan in use on both machines, and how it behaves on `/clear` and resume.
+- Whether fast-mode (metered) traffic moves the subscription windows; needed for D8.
+- Whether `PreToolUse` on the Agent tool exposes the requested `model`, which would let the nudge be specific at spawn time.
+- That a stdio server and a concurrent `scan` coexist cleanly on the WAL database at its current size.
+- How a metered-spend exception (1.5) is declared and recorded: by whom, at what grain (session, task, sprint), and where the booked-revenue offset comes from. D5 has no write tools, so this is either a hook-supplied tag, a config-declared sprint window, or a later decision to add one write tool.
+
+## 6. Out of scope
+
+- Changing the session model, or any automatic routing.
+- Calling the undocumented usage endpoint.
+- Environmental impact in connector responses (the data is there; add on request).
+- Any dashboard work.
+- Tier-aware pricing (Issue #11) and log rotation (Issue #9), which stay in the deferred queue.
+
+## 7. Sign-off
+
+- D1, D2, D3: signed off 2026-12-05 as recommended. Built as v0.1.27.
+- D4 through D11: signed off 2026-12-05 as recommended.
+- D12: added and signed off 2026-12-05.
+
+## 8. Phase 1 build findings (v0.1.27)
+
+### 8.1 Backfill reads the stored raw payload, not the transcripts
+
+D3 proposed backfilling by rescan. That cannot work, for two reasons found in the code and the data. Event inserts are `INSERT OR IGNORE`, so a rescan skips every row that already exists and never updates it. And the database reaches back to 2026-04-06 while the oldest transcript still on disk is from 2026-05-26.
+
+Every event in the maintainer's database has its raw payload stored (`store_raw = true`), so `tokenscale backfill captures` reads `events.raw` and runs it through the live parser. A backfilled row is therefore identical to one ingested by v0.1.27. It is a separate command, not part of the migration: it rewrites every event row, which should not happen implicitly when a database is opened. Databases ingested with `store_raw = false` have nothing to read; `scan --rebuild` is the elective path, the same posture as the v0.1.16 captures.
+
+Forward-only: migration `20261205000001_budget_capture` is additive and has no down migration. Stated here, in the migration header, and in the CHANGELOG.
+
+### 8.2 What the full transcript sample showed (161,263 assistant lines, 3,556 files)
+
+| Field | Values observed |
+|---|---|
+| `effort` | high 65%, medium 31%, xhigh 1.5%, low under 0.1%, absent 3% |
+| `speed` | standard 81%, absent or null 19%, fast 143 lines |
+| `isSidechain` | true on 43% of lines |
+| `entrypoint` | claude-vscode 88%, cli 10%, sdk-cli 1.3%, claude-desktop 0.2% |
+| `requestedModel` | present from Claude Code 2.1.296 (2026-10-13); differs from the served model only by the `[1m]` context suffix |
+| `thinking_tokens` | present from 2.1.245 (2026-08-25) |
+
+Subagent traffic is a large share: 30% of events and 15% of output tokens in the database. That is the traffic where a thread has a model choice, so D10's advisory lever is worth having. Fast-mode use is negligible in this history: 139 events, all on 2026-06-02.
+
+Two fields seen and deliberately not captured, as candidates for later: `message.usage.inference_geo` (`global` on 60% of lines), which bears on the serving-region assumption in the environmental model, and `advisorModel`.
+
+### 8.3 Release-gate smoke (copy of the production database, 2.3 GB, 132,101 events)
+
+| Check | Result |
+|---|---|
+| Migration | applied in under one second |
+| Backfill | 132,101 events in 21.5 s; database grew 10 MB; second run a no-op |
+| Token totals before and after | identical |
+| `PRAGMA quick_check` | ok |
+| Independent comparison of every row's seven columns against its raw payload (Python, not the Rust parser) | 0 mismatches, including rows parsed live after the backfill |
+| Full rescan of 3,701 transcripts, v0.1.26 versus this build, on separate copies | same total line count accounted for, 0 malformed in both |
+| Status line command | 4.5 ms median, 5.1 ms worst of 200 runs; exits 0 on garbage input, empty input, and an unwritable spool directory |
+| Spool ingest | readings land once; unchanged file skipped; re-read on growth dedupes |
+| v0.1.26 binary against the migrated copy | refuses, exit code 3 |
+
+No code bug surfaced in the smoke. One behavior was changed because of it: the host label is the first DNS label of the host name, since macOS reported a fully qualified name that varies by network.
+
+### 8.4 Section 5 items, status
+
+- Status line frequency and runtime: documented cadence in 1.1; runtime measured above. Closed.
+- `rate_limits` present on both machines, and behavior on `/clear` and resume: open until the status line is configured and real snapshots exist.
+- Whether fast-mode traffic moves the windows: open; needs real snapshots. Little history to test against (8.2).
+- `PreToolUse` exposure of the Agent `model` parameter: open, phase 2.
+- Stdio server beside a concurrent scan: open, phase 2.
+
+### 8.5 Owed now that D11 is signed off
+
+Add the seven capture columns to the `usage_events` row shape in `docs/spec-engineering-cost-service.md`.

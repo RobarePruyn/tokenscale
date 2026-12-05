@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version      = "0.1.26"
+version      = "0.1.27"
 edition      = "2021"
 # 1.82 (Oct 2024) is the floor — we use `Option::is_none_or` and other
 # stabilizations from that release. See docs/decisions.md.
@@ -94,6 +94,12 @@ shlex = "1"
 
 # --- Path helpers (~/.config/tokenscale, ~/.claude, ProjectDirs) ---
 directories = "6"
+
+# --- Host name for status line snapshots (v0.1.27) ---
+# Utilization is account-wide but observed per machine; each snapshot
+# records which machine saw it. Default features off: only the host name
+# lookup is used.
+whoami = { version = "1", default-features = false }
 
 # --- Internal crates (relative paths so the workspace builds standalone) ---
 tokenscale-core       = { path = "crates/tokenscale-core",       version = "0.1.0" }

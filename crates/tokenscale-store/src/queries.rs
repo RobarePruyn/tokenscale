@@ -532,6 +532,7 @@ mod tests {
             parent_uuid: None,
             git_branch: None,
             raw: None,
+            captures: tokenscale_core::EventCaptures::default(),
         }
     }
 
@@ -654,6 +655,7 @@ mod tests {
             parent_uuid: None,
             git_branch: None,
             raw: None,
+            captures: tokenscale_core::EventCaptures::default(),
         };
         insert_events(
             &database,
@@ -735,6 +737,7 @@ mod tests {
             parent_uuid: None,
             git_branch: None,
             raw: None,
+            captures: tokenscale_core::EventCaptures::default(),
         };
         // 2026-04-20 is a Monday, 21 = Tue, 22 = Wed — all same ISO week.
         insert_events(
@@ -787,6 +790,7 @@ mod tests {
             parent_uuid: None,
             git_branch: None,
             raw: None,
+            captures: tokenscale_core::EventCaptures::default(),
         };
         insert_events(
             &database,
@@ -840,6 +844,7 @@ mod tests {
             parent_uuid: None,
             git_branch: None,
             raw: None,
+            captures: tokenscale_core::EventCaptures::default(),
         };
         insert_events(
             &database,

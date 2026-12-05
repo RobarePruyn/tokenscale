@@ -163,7 +163,7 @@ async fn collect_jsonl_recursive(
 /// Convert a `SystemTime` to nanoseconds since the unix epoch, saturating
 /// at i64 bounds. Negative result for pre-epoch times (which we never expect
 /// for Claude Code logs but handle defensively).
-fn system_time_to_unix_nanos(system_time: SystemTime) -> i64 {
+pub(crate) fn system_time_to_unix_nanos(system_time: SystemTime) -> i64 {
     match system_time.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(duration) => i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX),
         Err(error) => {

@@ -19,12 +19,15 @@
 //! optional fields default sensibly, missing required fields skip the
 //! line and log a warning rather than crashing the scan.
 
+mod backfill;
 mod error;
 mod parser;
 mod scan;
+pub mod statusline;
 mod walker;
 
+pub use backfill::{backfill_captures, CapturesBackfillSummary, DEFAULT_BACKFILL_BATCH_SIZE};
 pub use error::{IngestError, Result};
-pub use parser::{parse_line, ParseOutcome};
+pub use parser::{parse_captures, parse_line, ParseOutcome};
 pub use scan::{run_scan, run_scan_multi, ScanSummary};
 pub use walker::{walk_claude_code_root, walk_claude_code_roots, JsonlFile};
