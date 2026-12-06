@@ -8,16 +8,6 @@ Newest releases on top. Unreleased changes accumulate under `## Unreleased`.
 
 ## Unreleased
 
-**Research Sweep #4: factor file 0.8 to 0.9.** The quarterly review found no measurement of any Claude 4.x or 5-generation model, so no current-generation input or output value moves. Decisions D-R2 to D-R10 were signed off 2026-12-05; the record is the 2026-12-05 entry in `docs/research-log.md`.
-
-- **Reported energy falls for anyone using 1-hour prompt caching.** `wh_per_mtok_cache_write_1h` now equals the 5-minute value (1.25x input) on every Anthropic row. It was 2.0x input, copied from the price, but the price difference pays for retention time, not compute. On the maintainer's data, energy, CO2e and water fall 8.7 percent over the last 90 days and 9.1 percent all time. The rows are revised in place, so historical periods move as well.
-- **Opus 4, Opus 4.1 and Opus 3 lowered** from the 3x price proxy (1,170 / 5,850 Wh per MTok) to 390 / 1,950 for Opus 4 and 4.1 and 600 / 2,970 for Opus 3, on the evidence of third-party relative estimates. Usage on those models reports 67 and 49 percent less energy. Still ESTIMATES, bands 50 and 60.
-- **2023 grid rows** use AWS's disclosed 2023 figures: PUE 1.12 for Ohio and 1.13 for Oregon (was 1.15), on-site WUE 0.18 (was 0.15). Affects events dated 2023 only.
-- **New reference grid row `reference-srtv`**: the Memphis, Tennessee grid (0.410 kg CO2e per kWh), where part of Claude's non-AWS capacity sits. Nothing uses it unless selected. The serving-mix caveat in the factor file is rewritten from primary sources; the default stays AWS-only because no traffic split is published.
-- **Cache-read energy stays at 0.1x input**, with the evidence range (0.045x to 0.40x) now stated in the factor file and `docs/methodology.md` as the largest uncertainty for cache-heavy usage.
-- **Tokenizer inflation factor** 1.175 to 1.30 on Opus 4.7 and later, now cited to Anthropic. Informational; no computation reads it.
-- **Citations corrected**: the eGRID2023 release date, and first-party sources for the Opus 5.5 and Fable 5.2 notes. `pricing.toml` 1.5 to 1.6 is citation text only: no rate changed.
-
 ---
 
 ## v0.1.27, 2026-12-05
@@ -32,6 +22,18 @@ Newest releases on top. Unreleased changes accumulate under `## Unreleased`.
 **Schema: forward-only.** Migration `20261205000001_budget_capture` is additive (seven nullable columns, one new table), changes no existing value, and has no down migration. A v0.1.26 or older binary refuses to open a migrated database (exit code 3). Back up first if you may need to go back. A config file that sets `statusline_spool_dirs` is also rejected by older binaries, which do not know the key.
 
 **Release gate (real-database smoke, on a copy):** migration applied in under a second on a 2.3 GB database; backfill filled 132,101 events in 21 seconds with token totals unchanged and `quick_check` ok; an independent row-by-row comparison of every backfilled and live-parsed row against its raw payload found zero mismatches; a full rescan of 3,701 transcripts accounted for the same line count as v0.1.26 with zero malformed lines.
+
+**Also in this release: Research Sweep #4, factor file 0.8 to 0.9.** The tag was cut after the sweep landed on `main`, so the v0.1.27 binaries embed factor file 0.9 and pricing file 1.6. This entry sat under "Unreleased" when the tag was pushed and was moved here on 2026-12-05 to match what shipped.
+
+The quarterly review found no measurement of any Claude 4.x or 5-generation model, so no current-generation input or output value moves. Decisions D-R2 to D-R10 were signed off 2026-12-05; the record is the 2026-12-05 entry in `docs/research-log.md`.
+
+- **Reported energy falls for anyone using 1-hour prompt caching.** `wh_per_mtok_cache_write_1h` now equals the 5-minute value (1.25x input) on every Anthropic row. It was 2.0x input, copied from the price, but the price difference pays for retention time, not compute. On the maintainer's data, energy, CO2e and water fall 8.7 percent over the last 90 days and 9.1 percent all time. The rows are revised in place, so historical periods move as well.
+- **Opus 4, Opus 4.1 and Opus 3 lowered** from the 3x price proxy (1,170 / 5,850 Wh per MTok) to 390 / 1,950 for Opus 4 and 4.1 and 600 / 2,970 for Opus 3, on the evidence of third-party relative estimates. Usage on those models reports 67 and 49 percent less energy. Still ESTIMATES, bands 50 and 60.
+- **2023 grid rows** use AWS's disclosed 2023 figures: PUE 1.12 for Ohio and 1.13 for Oregon (was 1.15), on-site WUE 0.18 (was 0.15). Affects events dated 2023 only.
+- **New reference grid row `reference-srtv`**: the Memphis, Tennessee grid (0.410 kg CO2e per kWh), where part of Claude's non-AWS capacity sits. Nothing uses it unless selected. The serving-mix caveat in the factor file is rewritten from primary sources; the default stays AWS-only because no traffic split is published.
+- **Cache-read energy stays at 0.1x input**, with the evidence range (0.045x to 0.40x) now stated in the factor file and `docs/methodology.md` as the largest uncertainty for cache-heavy usage.
+- **Tokenizer inflation factor** 1.175 to 1.30 on Opus 4.7 and later, now cited to Anthropic. Informational; no computation reads it.
+- **Citations corrected**: the eGRID2023 release date, and first-party sources for the Opus 5.5 and Fable 5.2 notes. `pricing.toml` 1.5 to 1.6 is citation text only: no rate changed.
 
 ---
 
