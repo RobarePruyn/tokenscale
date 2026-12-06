@@ -1,6 +1,6 @@
 # Budget connector: real-time usage, cost, and subscription utilization for Claude Code threads
 
-**Status**: SIGNED OFF 2026-12-05. D1 through D3 ("ready for phase 1") are built as v0.1.27; build findings in section 8. D4 through D11 signed off as recommended ("all four items are approved"), with D12 added and signed off the same day. Phase 2 is next.
+**Status**: SIGNED OFF 2026-12-05. D1 through D3 ("ready for phase 1") are built as v0.1.27; build findings in section 8. D4 through D11 signed off as recommended ("all four items are approved"), with D12 added and signed off the same day. Phase 2 (D4 through D7, D12) is built as v0.1.28; build findings, including three places where the build departs from the decision text, in section 9. Phase 3 waits on three weeks of snapshots.
 
 **Trigger**: maintainer question of 2026-12-05: how far is tokenscale from giving a running Claude Code thread real-time usage and cost, so it can make informed choices about models and tasks against weekly and monthly subscription utilization, and forecast likely cost and time for a task. Proposed form: an MCP-style connector.
 
@@ -237,9 +237,76 @@ No code bug surfaced in the smoke. One behavior was changed because of it: the h
 - Status line frequency and runtime: documented cadence in 1.1; runtime measured above. Closed.
 - `rate_limits` present on both machines, and behavior on `/clear` and resume: open until the status line is configured and real snapshots exist.
 - Whether fast-mode traffic moves the windows: open; needs real snapshots. Little history to test against (8.2).
-- `PreToolUse` exposure of the Agent `model` parameter: open, phase 2.
-- Stdio server beside a concurrent scan: open, phase 2.
+- `PreToolUse` exposure of the Agent `model` parameter: the hooks reference (read 2026-12-05) lists the subagent tool as `Agent` and its input as carrying `subagent_type` and an optional `model`, and `PreToolUse` can return `additionalContext`. Read from a summary of the page, not verbatim, and not exercised. Not used in phase 2; open as a phase 4 option for a spawn-time nudge.
+- Stdio server beside a concurrent scan: closed, with a finding. See 9.2.
 
 ### 8.5 Owed now that D11 is signed off
 
-Add the seven capture columns to the `usage_events` row shape in `docs/spec-engineering-cost-service.md`.
+Add the seven capture columns to the `usage_events` row shape in `docs/spec-engineering-cost-service.md`. Done with v0.1.28 (`service_tier` was already there; the other six were added beside it).
+
+## 9. Phase 2 build findings (v0.1.28)
+
+No schema change and no migration. New crate `tokenscale-connector`; subcommands `tokenscale mcp` and `tokenscale hook`; config section `[budget]`.
+
+### 9.1 Protocol: two eras, written by hand
+
+The MCP specification's latest revision when this was built is 2026-07-28. It removes the `initialize` handshake: every request carries its protocol version and client capabilities in `params._meta`, the client learns the server from `server/discover`, and every result carries `resultType`. Claude Code asks stdio servers for that revision first and falls back to the handshake.
+
+The server answers both on one process, which the specification allows: a request with a protocol version in `_meta` is served under 2026-07-28, one without under the handshake revisions (2025-11-25 back to 2024-11-05). It is about 250 lines with no SDK dependency. That was a choice: the surface is four read-only tools, and an SDK's support for a revision this new could not be established from documentation.
+
+Verified against Claude Code 2.1.337 in a one-shot session, with the wire traffic logged: by default the client sent `server/discover`, `tools/list` and `tools/call` under 2026-07-28; with `MCP_PROTOCOL_NEGOTIATION=legacy` it sent `initialize` (2025-11-25), `notifications/initialized`, `tools/list` and `tools/call`. Both runs returned correct tool results to the model.
+
+Tool results are one text block holding compact JSON. No `outputSchema` is declared, so no `structuredContent` is owed; that keeps each answer to one copy in the thread's context (1,700 to 2,700 characters per call in the smoke).
+
+### 9.2 Departure from D4: the connector does not scan on every call
+
+D4 said the server would run "one bounded incremental scan per call, rate-limited to a floor interval". Measured on a copy of the production database, an incremental scan with one changed transcript takes about 8 seconds (two runs: 8.2 s and 7.9 s). Most of that is not parsing: the scan ends by re-running commit extraction over every Bash tool use in the database (93,068 rows, 1.9 s for one statement alone) and an orphan count, whatever changed. That cost is not new, `serve` pays it every `scan_interval_seconds`, but it is too slow to put inside a tool call.
+
+As built:
+
+- `budget_status` never scans. It reads the status line's per-session state files directly and ingests the spool (a `stat` per file) for burn-rate history. Measured: 1 to 10 ms.
+- The usage tools ask the database when a transcript was last ingested. If that is within `budget.scan_floor_seconds` (default 120, deliberately above `serve`'s 60), the connector does not scan and reports that time as `as_of`. A running `serve` therefore means the connector never scans. Measured: 65 to 160 ms per call.
+- Only when the last scan is older than the floor does the connector scan, once per floor interval per process. A failure leaves `stale: true` and a note, and the tool still answers.
+
+Concurrency, tested by running `scan --rescan` on the copy while calling tools:
+
+- Reads beside a writer: no errors, 10 to 100 ms. WAL does what it should.
+- Two writers (the connector forced to scan with the floor at 0 while the rescan ran): the connector's scan completed, and the other process's scan **died with `database is locked` (SQLite code 5)**. The cause is in the existing write path, not the connector: `insert_events` opens a deferred transaction, reads (the uuid pre-check), then writes, and SQLite refuses to upgrade that read to a write when another connection has committed in between. `busy_timeout` does not apply to that case. Any two scanners can hit it today, for example a manual `tokenscale scan` beside `serve`.
+- The connector's design avoids being the second writer in the normal case (it does not scan while `serve` is scanning), and treats its own scan failure as staleness. The underlying fix is to open write transactions with `BEGIN IMMEDIATE`; that touches the release-gated ingest path and is proposed as its own change, not folded into this release.
+
+Two follow-ups proposed from this section, neither built: `BEGIN IMMEDIATE` on scan write transactions, and making the end-of-scan commit extraction incremental (it is most of the 8 seconds, every minute, on the machine running `serve`).
+
+### 9.3 Release-gate smoke (copy of the production database, 132,317 events, backfilled)
+
+| Check | Result |
+|---|---|
+| Server start to first response | 6 ms |
+| `budget_status` | 1 to 10 ms; simulated readings assessed correctly (46 percent with half the window gone: projected 92, pressure `watch`) |
+| `session_cost`, this session | 65 ms; 739 events, seven models, subagent share 1.7 percent of cost |
+| `usage_summary`, 30 days by model and 90 days by project | 95 and 160 ms; 30-day subagent share 22.5 percent of cost |
+| `model_rates` | 75 ms; at the account's 30-day token mix (97.6 percent cache read) opus is 27 times haiku, fable 41 times |
+| Session inference from `CLAUDE_PROJECT_DIR` | resolved the right session; `resolved_by` reports which path was used |
+| Both protocol eras on one process; exit on stdin close | pass, exit code 0 |
+| Hook: session start, quiet prompt, warn crossing with session cost, repeat prompt | id announced once, silent, one notice, silent |
+| Hook on garbage, empty input, missing spool directory | prints nothing, exit 0 |
+| Hook runtime | 4.0 ms median, 5.2 ms worst of 200 |
+| Workspace tests | 313 pass (276 before); clippy warning count unchanged at 29 |
+
+The production database and `~/.claude/settings.json` were not touched. Subagent shares read 0 on a database that has not had `tokenscale backfill captures` run; the tools say so in a note instead of reporting a silent zero.
+
+### 9.4 Other departures and choices, for review
+
+- **D5 "staleness flag"**: for `budget_status`, `stale` means the newest reading is more than 15 minutes old (or the spool could not be read); for the usage tools it means the last attempt to bring usage current failed. `as_of` is the newest reading's time and the last scan's time respectively.
+- **D7 thresholds**: 70 percent as decided, plus a second notice at 90 (`window_critical_pct`). The session cost default is $25 at list price, repeated at each doubling; a default had to be chosen and this one is a guess to be tuned against real sessions. Notices are remembered per window instance in a small file beside the session state, so each is said once; a session start (which includes `/clear` and compaction) restates standing pressure because the context that held the earlier notice may be gone.
+- **D7 projection in the hook** uses the window's average rate only, since the hook reads no history. `budget_status` prefers the recent burn rate when at least ten minutes (five-hour window) or two hours (seven-day window) of readings exist. Neither projects from the average until a tenth of the window has elapsed.
+- **D10 recommendation** is a fixed table from pressure level to subagent alias and effort (`sonnet` at watch, `haiku` at high and critical). It is not informed by task or by Steward tiers; tiers attach through the data-source interface when they exist.
+- **Policy (1.5)**: the operator's sentence is configuration (`budget.policy_note`), repeated verbatim in `budget_status` and in hook notices. Nothing about Mediacast is compiled into the open-source tool. The built-in advice says that moving work to metered spend is the operator's decision. How an exception is declared and recorded remains open (section 5).
+- **Alias mapping in `model_rates`**: each alias maps to the newest priced model of its family. Claude Code decides what an alias resolves to; the tool says so.
+- **D12**: the interface is the `BudgetDataSource` trait. The tool tests run against an in-memory implementation with no database, which is the evidence that the tools do not depend on SQLite.
+- **Pricing sync**: `tokenscale mcp` syncs the pricing file into the database at start, as `serve` does and under the same refusals, because someone who only scans would otherwise get zero costs.
+
+### 9.5 Section 5 items, status after phase 2
+
+- `rate_limits` on both machines, `/clear` and resume behavior, and whether fast-mode traffic moves the windows: still open; they need the status line configured and real snapshots.
+- Whether `session_id` changes on `/clear`, resume, or compaction: not documented. The hook does not depend on the answer: it announces whatever id each `SessionStart` carries.
+- Metered-spend exception declaration: open.

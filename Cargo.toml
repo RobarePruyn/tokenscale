@@ -13,10 +13,11 @@ members = [
     "crates/tokenscale-ingest-api",
     "crates/tokenscale-store",
     "crates/tokenscale-server",
+    "crates/tokenscale-connector",
 ]
 
 [workspace.package]
-version      = "0.1.27"
+version      = "0.1.28"
 edition      = "2021"
 # 1.82 (Oct 2024) is the floor — we use `Option::is_none_or` and other
 # stabilizations from that release. See docs/decisions.md.
@@ -33,7 +34,7 @@ description  = "Self-hostable Anthropic usage and environmental-impact dashboard
 # ----------------------------------------------------------------------------
 [workspace.dependencies]
 # --- Async runtime ---
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "signal", "time", "io-util", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "signal", "time", "io-util", "io-std", "sync"] }
 
 # --- Error handling ---
 # `thiserror` for library crates; `anyhow` for the CLI entrypoint and one-off contexts.
@@ -107,6 +108,7 @@ tokenscale-ingest-cc  = { path = "crates/tokenscale-ingest-cc",  version = "0.1.
 tokenscale-ingest-api = { path = "crates/tokenscale-ingest-api", version = "0.1.0" }
 tokenscale-store      = { path = "crates/tokenscale-store",      version = "0.1.0" }
 tokenscale-server     = { path = "crates/tokenscale-server",     version = "0.1.0" }
+tokenscale-connector  = { path = "crates/tokenscale-connector",  version = "0.1.0" }
 
 # ----------------------------------------------------------------------------
 # Workspace-wide lints. Pedantic clippy is on by default with the noisiest

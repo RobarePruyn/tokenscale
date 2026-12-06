@@ -47,6 +47,52 @@ pub struct Config {
     pub auth: AuthConfig,
     pub pricing: PricingConfig,
     pub factors: FactorsConfig,
+    pub budget: BudgetConfig,
+}
+
+/// Budget connector settings (v0.1.28): the thresholds `tokenscale mcp`
+/// and `tokenscale hook` judge against. See
+/// `docs/roadmap-budget-connector.md` (D7).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BudgetConfig {
+    /// A utilization window at or above this percentage is under
+    /// pressure: the hook says so once, and `budget_status` advises a
+    /// cheaper subagent model.
+    pub window_warn_pct: f64,
+
+    /// A window at or above this percentage is nearly gone.
+    pub window_critical_pct: f64,
+
+    /// Session cost (Claude Code's own list-price estimate, in USD) at
+    /// which the hook speaks, and again at each doubling. 0 turns the
+    /// session notice off.
+    pub session_cost_warn_usd: f64,
+
+    /// One sentence of operating policy, repeated verbatim in budget
+    /// advice so a thread reasons under your rules. For example when
+    /// metered API spend is acceptable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_note: Option<String>,
+
+    /// How old the database's last scan may be, in seconds, before
+    /// `tokenscale mcp` runs an incremental scan itself to bring usage
+    /// current. Keep it above `[ingest].scan_interval_seconds` so a
+    /// running `tokenscale serve` always satisfies it and the connector
+    /// never pays for a scan.
+    pub scan_floor_seconds: u64,
+}
+
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self {
+            window_warn_pct: 70.0,
+            window_critical_pct: 90.0,
+            session_cost_warn_usd: 25.0,
+            policy_note: None,
+            scan_floor_seconds: 120,
+        }
+    }
 }
 
 /// Per-event impact compute settings. Lives in its own table because
@@ -523,4 +569,24 @@ store_raw = false
         let config = Config::load_or_default(&path).unwrap();
         assert!(!config.ingest.store_raw);
     }
+    #[test]
+    fn budget_section_defaults_and_overrides() {
+        let defaults = Config::default();
+        assert!((defaults.budget.window_warn_pct - 70.0).abs() < f64::EPSILON);
+        assert_eq!(defaults.budget.scan_floor_seconds, 120);
+        assert!(
+            defaults.budget.scan_floor_seconds > defaults.ingest.scan_interval_seconds,
+            "a running serve must always satisfy the connector's scan floor"
+        );
+
+        let parsed: Config = toml::from_str(
+            "[budget]\nwindow_warn_pct = 60\nsession_cost_warn_usd = 0\npolicy_note = \"Subscription first.\"\n",
+        )
+        .unwrap();
+        assert!((parsed.budget.window_warn_pct - 60.0).abs() < f64::EPSILON);
+        assert!((parsed.budget.window_critical_pct - 90.0).abs() < f64::EPSILON);
+        assert_eq!(parsed.budget.policy_note.as_deref(), Some("Subscription first."));
+        assert!(toml::from_str::<Config>("[budget]\nwarn = 1\n").is_err());
+    }
+
 }

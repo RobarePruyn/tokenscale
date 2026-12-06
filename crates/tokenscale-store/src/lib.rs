@@ -18,6 +18,7 @@
 
 mod audit;
 mod billing;
+mod budget_queries;
 mod captures_backfill;
 mod commit_data;
 mod commit_extract;
@@ -40,6 +41,10 @@ pub use audit::{audit_pricing_launch_dates, PricingLaunchDateAuditRow};
 pub use billing::{
     delete_billing_charges_by_source, insert_billing_charges, list_billing_charges_in_window,
     sum_billing_charges_in_window, BillingChargeInsertSummary, BillingChargeRow,
+};
+pub use budget_queries::{
+    rate_limit_history, session_last_event_at, usage_cost_rows, UsageCostRow, UsageFilter,
+    UsageGroupBy, WindowHistoryPoint,
 };
 pub use captures_backfill::{
     apply_captures_backfill, captures_backfill_cursor, fetch_captures_backfill_batch,

@@ -1,0 +1,200 @@
+//! The data-source interface the connector's tools are written against
+//! (D12 of `docs/roadmap-budget-connector.md`).
+//!
+//! The tools never see SQLite. They ask a [`BudgetDataSource`] for
+//! readings, usage, and rates, and shape the answers. [`crate::local`]
+//! implements the trait over the local database and status line spool;
+//! the engineering cost service's `/api/v2` is the planned second
+//! implementation, with no change to tool names, arguments, or response
+//! shapes.
+
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::Serialize;
+use tokenscale_core::RateLimitReading;
+
+use crate::budget::WindowPoint;
+
+/// Failure inside a data source. The tools turn it into a tool error
+/// the calling thread can read; nothing here is recoverable by retrying
+/// with different arguments.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct SourceError(pub String);
+
+impl SourceError {
+    pub fn from_display(error: impl std::fmt::Display) -> Self {
+        Self(error.to_string())
+    }
+}
+
+pub type SourceResult<T> = std::result::Result<T, SourceError>;
+
+/// How current the source's data is after a refresh attempt.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Freshness {
+    /// When the source last brought its data current.
+    pub as_of: DateTime<Utc>,
+    /// True when the last attempt to bring it current failed, so the
+    /// answer rests on older data.
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// What a tool is about to read, so a source refreshes no more than
+/// that needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshScope {
+    /// Utilization windows and their history only.
+    Windows,
+    /// Usage events (and therefore cost).
+    Usage,
+}
+
+/// Extra grouping key for usage cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageGrouping {
+    None,
+    Project,
+}
+
+/// Which usage to return.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageQuery {
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+    pub session_id: Option<String>,
+    pub project_id: Option<String>,
+}
+
+/// One cell of list-price usage: a (group, model, subagent, speed)
+/// combination.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageCell {
+    pub group_key: Option<String>,
+    pub model: String,
+    pub is_sidechain: bool,
+    pub is_fast: bool,
+    pub events: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_5m_tokens: u64,
+    pub cache_write_1h_tokens: u64,
+    pub cost_usd: f64,
+    pub events_missing_pricing: u64,
+    /// Events with no subagent flag recorded; they are counted as
+    /// main-thread traffic.
+    pub events_missing_captures: u64,
+    pub first_event_at: Option<DateTime<Utc>>,
+    pub last_event_at: Option<DateTime<Utc>>,
+}
+
+/// How the connector decided which session is asking (D6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionResolution {
+    /// The caller passed `session_id`. Authoritative.
+    Argument,
+    /// Inferred: the session most recently seen in the caller's project
+    /// directory.
+    ProjectDir,
+}
+
+/// A session picked by inference.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InferredSession {
+    pub session_id: String,
+    /// More than one session was recently active in the same project
+    /// directory, so the pick may be the wrong one.
+    pub ambiguous: bool,
+}
+
+/// What Claude Code itself last reported about a session, through the
+/// status line.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SessionReport {
+    pub observed_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fast_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_dir: Option<String>,
+    /// Claude Code's own client-side cost estimate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_cost_usd: Option<f64>,
+    /// Active time: accumulates across resumes, excludes idle time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_duration_ms: Option<i64>,
+}
+
+/// One priced model, as of a date.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelRate {
+    pub model: String,
+    pub display_name: String,
+    pub valid_from: String,
+    pub input_usd_per_mtok: f64,
+    pub output_usd_per_mtok: f64,
+    pub cache_read_usd_per_mtok: f64,
+    pub cache_write_5m_multiplier: f64,
+    pub cache_write_1h_multiplier: f64,
+}
+
+/// The price list in force, with its provenance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateCard {
+    pub file_version: Option<String>,
+    pub file_published: Option<String>,
+    /// Latest row per model whose `valid_from` is on or before the
+    /// requested date.
+    pub rates: Vec<ModelRate>,
+}
+
+/// Where the connector's numbers come from.
+///
+/// Implementations are used from one task at a time (the stdio server
+/// handles requests in order), so the futures need not be `Send`.
+#[allow(async_fn_in_trait)]
+pub trait BudgetDataSource {
+    /// Bring the data in `scope` current where that is worth its cost,
+    /// and say how current it now is. Called at the start of every
+    /// tool.
+    async fn refresh(&self, scope: RefreshScope) -> Freshness;
+
+    /// The newest reading of each utilization window, whichever session
+    /// or machine observed it.
+    async fn latest_windows(&self) -> SourceResult<Vec<RateLimitReading>>;
+
+    /// A window's readings at or after `since`, oldest first.
+    async fn window_history(
+        &self,
+        window: &str,
+        since: DateTime<Utc>,
+    ) -> SourceResult<Vec<WindowPoint>>;
+
+    /// List-price usage for the matching events.
+    async fn usage(
+        &self,
+        query: &UsageQuery,
+        grouping: UsageGrouping,
+    ) -> SourceResult<Vec<UsageCell>>;
+
+    /// The session most recently active in `project_dir`, if any.
+    async fn infer_session(&self, project_dir: &str) -> SourceResult<Option<InferredSession>>;
+
+    /// What Claude Code last reported about a session.
+    async fn session_report(&self, session_id: &str) -> SourceResult<Option<SessionReport>>;
+
+    /// Prices in force on `on`.
+    fn rate_card(&self, on: NaiveDate) -> RateCard;
+
+    /// The routing tier Steward assigns a model, when tier assignments
+    /// are available to this source. The local source has none.
+    fn tier_of(&self, model: &str) -> Option<String>;
+}

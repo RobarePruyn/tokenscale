@@ -91,6 +91,13 @@ usage_events (
   input_tokens, output_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens  bigint,
   prompt_tokens   bigint,                   -- input + cache_read + cache writes; the key for prompt-length pricing
   service_tier    text,                     -- provider-reported (JSONL service_tier), kept raw
+  -- request metadata captured from Claude Code JSONL since tokenscale v0.1.27 (budget connector D3, D11); all nullable, NULL for sources that do not report them:
+  effort          text,                     -- session reasoning effort at call time: low, medium, high, xhigh, max
+  speed           text,                     -- standard or fast; fast is metered traffic outside a subscription
+  requested_model text,                     -- what the client asked for, including any context suffix such as [1m]; model_raw is what served
+  thinking_tokens bigint,                   -- a subset of output_tokens, not an addition to it
+  is_sidechain    boolean,                  -- subagent traffic, where the calling thread had a model choice
+  entrypoint      text,                     -- client surface: cli, claude-vscode, sdk-cli, claude-desktop
   served_by       text,                     -- the infrastructure provider that served the call when a gateway reports it (OpenRouter: DeepInfra, Amazon Bedrock, ...); NULL for first-party; feeds the serving-mix caveat in the impact model
   cost_usd        numeric(14,6),            -- API list-rate cost at occurred_at, materialized at ingest; NULL = unpriced
   cost_rate_id    bigint FK price_rates,    -- which rate priced it (audit trail; NULL = unpriced)

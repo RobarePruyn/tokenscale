@@ -236,6 +236,45 @@ pub fn session_state_path(spool_dir: &Path, session_id: &str) -> PathBuf {
         .join(format!("{}.json", path_component(session_id)))
 }
 
+/// Every readable per-session state file in a spool directory: the most
+/// recent snapshot each session reported, whether or not it was spooled.
+/// The budget connector and the nudge hook read these for the freshest
+/// view without opening the database. A missing directory is empty, and
+/// unreadable or foreign files are skipped.
+#[must_use]
+pub fn read_session_states(spool_dir: &Path) -> Vec<StatuslineSnapshot> {
+    let Ok(entries) = std::fs::read_dir(spool_dir.join("sessions")) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("json"))
+        .filter_map(|path| std::fs::read(path).ok())
+        .filter_map(|bytes| serde_json::from_slice::<StatuslineSnapshot>(&bytes).ok())
+        .filter(|snapshot| snapshot.v == SPOOL_FORMAT_VERSION)
+        .collect()
+}
+
+/// The state file for one session, when it exists and parses.
+#[must_use]
+pub fn read_session_state(spool_dir: &Path, session_id: &str) -> Option<StatuslineSnapshot> {
+    let bytes = std::fs::read(session_state_path(spool_dir, session_id)).ok()?;
+    let snapshot: StatuslineSnapshot = serde_json::from_slice(&bytes).ok()?;
+    (snapshot.v == SPOOL_FORMAT_VERSION).then_some(snapshot)
+}
+
+/// Path of the nudge hook's per-session memory (what it has already
+/// said), beside the session state file. The `.hook` suffix keeps it
+/// out of [`read_session_states`], which reads `*.json` as snapshots
+/// and would reject it anyway.
+#[must_use]
+pub fn hook_state_path(spool_dir: &Path, session_id: &str) -> PathBuf {
+    spool_dir
+        .join("sessions")
+        .join(format!("{}.hook", path_component(session_id)))
+}
+
 /// Path of the spool file a snapshot belongs to: one file per host per
 /// UTC month, so files stay small and two machines syncing into one
 /// directory never write the same file.

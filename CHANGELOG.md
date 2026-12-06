@@ -10,6 +10,23 @@ Newest releases on top. Unreleased changes accumulate under `## Unreleased`.
 
 ---
 
+## v0.1.28, 2026-12-05
+
+**Budget connector, phase 2: the connector.** Second of four phases in `docs/roadmap-budget-connector.md` (D4 through D12 signed off 2026-12-05). A running Claude Code thread can now ask what the subscription has left and what its work is costing. No schema change and no migration in this release.
+
+- **`tokenscale mcp`**: an MCP server on stdin and stdout that Claude Code starts with each session. Four read-only tools: `budget_status` (both windows with percent used, time to reset, burn rate, projected percent at reset, a pressure level, and advice on subagent model and effort), `session_cost` (list-price cost by model, subagent share, metered fast-mode share), `usage_summary` (cost by model or project over recent days), and `model_rates` (alias prices and relative cost at the account's own token mix). Register with `claude mcp add --scope user tokenscale -- tokenscale mcp`.
+- **`tokenscale hook`**: a Claude Code hook for `SessionStart` and `UserPromptSubmit`. It puts one short notice into the thread's context when a window crosses 70 or 90 percent, when a window becomes projected to run out before reset, or when the session passes a cost level, each said once, and it gives the thread its session id. Silent otherwise. Reads only the status line state files, runs in about 4 ms, never opens the database, always exits 0.
+- **`[budget]` config section**: `window_warn_pct`, `window_critical_pct`, `session_cost_warn_usd`, `policy_note` (a sentence of operating policy repeated in the advice), `scan_floor_seconds`. As with any new config key, a config file that sets one is rejected by older binaries.
+- **Advisory only.** The connector recommends and never switches a model or a setting. Window projections are percentages; a cost-denominated projection waits for calibration (phase 3).
+- **Built against a data-source interface** (D12), not against SQLite, so the same tools can later sit over the engineering cost service. Responses carry a model's Steward tier when a source has tier assignments; the local source has none yet.
+- **Protocol.** The server speaks MCP revision 2026-07-28 (no handshake, `server/discover`) and the earlier `initialize` handshake, on one process. Both were exercised against Claude Code 2.1.337.
+- **Usage freshness.** The connector does not scan when the database was scanned within `scan_floor_seconds` (default 120), which a running `tokenscale serve` always satisfies. An incremental scan was measured at about 8 seconds on the maintainer's 2.3 GB database, too slow to run inside a tool call by default. See section 9 of the scoping doc.
+- New crate `tokenscale-connector`. New store queries for grouped list-price usage and window history.
+
+Release-gate results on a copy of the production database (132,317 events) are in section 9.3 of the scoping doc.
+
+---
+
 ## v0.1.27, 2026-12-05
 
 **Budget connector, phase 1: capture.** First of four phases in `docs/roadmap-budget-connector.md` (D1 through D3 signed off 2026-12-05). This release only collects; nothing in the dashboard or API changes yet. It ships first because the later phases (the MCP connector, calibration, forecasting) need weeks of the data it starts recording.

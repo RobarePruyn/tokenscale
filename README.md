@@ -190,6 +190,7 @@ Notable fields:
 | `ingest.claude_code_roots` | List of directories to walk for Claude Code JSONL session logs. List multiple paths for multi-machine setups (see [Multi-machine setup](#multi-machine-setup) below). | `["~/.claude/projects"]` (auto-detected) |
 | `ingest.scan_interval_seconds` | How often `tokenscale serve` re-scans in the background. `0` disables auto-scan. | `60` |
 | `ingest.statusline_spool_dirs` | Extra status line spool directories to read, beyond this machine's own. See [Subscription utilization capture](#subscription-utilization-capture). | (unset) |
+| `budget.*` | Thresholds and policy note for the budget connector. See [Budget connector](#budget-connector). | (see section) |
 | `storage.database_path` | Override the SQLite file location | (auto-detected) |
 | `server.bind` | Address the server binds to | `127.0.0.1:8787` |
 | `auth.mode` | `localhost` (no auth) or `network` (passkey required, Phase 3) | `localhost` |
@@ -274,6 +275,56 @@ Spool file names include the host name, so two machines never write the same fil
 
 If you already have a status line command, keep it: have your script pipe its stdin through `tokenscale statusline >/dev/null` as well, and print what you like.
 
+## Budget connector
+
+With utilization being captured, a Claude Code thread can ask what it has left and what its work is costing, and choose models accordingly. Two optional parts, each useful alone. Both need the status line capture above.
+
+**The tools.** `tokenscale mcp` is an MCP server that Claude Code starts with each session. Register it once for every project:
+
+```bash
+claude mcp add --scope user tokenscale -- tokenscale mcp
+```
+
+It offers four read-only tools:
+
+| Tool | Answers |
+|---|---|
+| `budget_status` | Both subscription windows: percent used, time to reset, burn rate, projected percent at reset, a pressure level, and advice on subagent model and effort |
+| `session_cost` | What one session has cost at API list price, by model, with the share spent by subagents and any metered fast-mode share |
+| `usage_summary` | Cost and tokens over the last N days, by model or by project |
+| `model_rates` | Prices of the `haiku`, `sonnet`, `opus` and `fable` aliases and how many times more each costs than the cheapest, at your own recent token mix |
+
+**The nudge.** `tokenscale hook` puts one short notice into the thread's context when something crosses a threshold: a window passes 70 percent, then 90; a window becomes projected to run out before it resets; or the session passes $25 at list price, and again at each doubling. Each is said once. It also tells the thread its own session id, which the tools use to pick the right session when several share a directory. On every other prompt it prints nothing. Add to `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "SessionStart":     [{ "hooks": [{ "type": "command", "command": "tokenscale hook" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "tokenscale hook" }] }]
+  }
+}
+```
+
+The hook reads only the status line's small state files, takes about 4 ms, and always exits 0, so it cannot block or delay a prompt. If your status line uses `--spool-dir`, give the hook the same flag.
+
+Thresholds, and a sentence of your own policy to repeat in the advice, go under `[budget]` in the config file:
+
+```toml
+[budget]
+window_warn_pct = 70
+window_critical_pct = 90
+session_cost_warn_usd = 25      # 0 turns the session notice off
+policy_note = "Stay inside the subscription; metered API spend needs sign-off."
+```
+
+What to expect from it:
+
+- **It advises and never acts.** Nothing here switches a model or changes a setting.
+- **Percentages, not dollars, for the windows.** Anthropic reports a window only as a percentage. Costs elsewhere are API list price, the unit for comparing models and sessions, not what a subscription bills.
+- **Projections are simple.** They hold the recent burn rate (or, without enough history, the window's average rate) to the reset, and say which. Each carries a confidence.
+- **Utilization is account-wide.** Usage on claude.ai, or on a machine without the status line, moves the percentages without the connector seeing why.
+- **Usage figures are as fresh as the last scan.** With `tokenscale serve` running they are at most about a minute old. Without it, the connector runs a scan itself when the last one is more than `budget.scan_floor_seconds` old, which can take several seconds on a large database.
+
 ## Building from source
 
 For contributors, or anyone who'd rather not use a pre-built binary:
@@ -323,6 +374,7 @@ tokenscale/
 │   ├── tokenscale-ingest-cc/     # Claude Code JSONL ingester
 │   ├── tokenscale-ingest-api/    # Anthropic Admin API ingester (Phase 2)
 │   ├── tokenscale-store/         # sqlx schema, migrations, queries, factors sync
+│   ├── tokenscale-connector/     # budget connector: MCP stdio server, prompt hook
 │   └── tokenscale-server/        # axum HTTP server, embedded SPA
 ├── frontend/                     # Vite + React + Tailwind + Recharts SPA
 ├── migrations/                   # sqlx migrations (SQL files)

@@ -1,0 +1,26 @@
+[package]
+name        = "tokenscale-connector"
+description = "Budget connector: MCP stdio server and prompt hook that tell a Claude Code thread what its subscription windows and sessions are costing."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+authors.workspace      = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tokenscale-core.workspace      = true
+tokenscale-store.workspace     = true
+tokenscale-ingest-cc.workspace = true
+serde.workspace                = true
+serde_json.workspace           = true
+thiserror.workspace            = true
+chrono.workspace               = true
+tokio.workspace                = true
+tracing.workspace              = true
+
+[dev-dependencies]
+tempfile = "3"

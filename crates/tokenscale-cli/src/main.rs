@@ -14,6 +14,10 @@
 //!   subscription utilization snapshots (v0.1.27).
 //! - `tokenscale backfill captures` — fill v0.1.27 event columns from stored
 //!   raw payloads.
+//! - `tokenscale mcp`             — budget connector: MCP stdio server for a
+//!   Claude Code session (v0.1.28).
+//! - `tokenscale hook`            — budget connector: prompt hook that speaks
+//!   when a budget threshold is crossed (v0.1.28).
 //! - `tokenscale factors update`  — Phase 3 — reserved no-op.
 //! - `tokenscale factors publish` — Phase 3 — reserved no-op.
 
@@ -24,6 +28,10 @@ use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokenscale_connector::{
+    run_hook, BudgetThresholds, HookSettings, LocalSource, LocalSourceSettings, McpServer,
+    ToolContext,
+};
 use tokenscale_core::{EnvironmentalFactorsFile, PricingFile};
 use tokenscale_ingest_cc::statusline::{
     ingest_statusline_spool, record_snapshot, render_status_line, StatuslineSnapshot,
@@ -130,6 +138,30 @@ enum TopLevelCommand {
         spool_dir: Option<PathBuf>,
     },
 
+    /// Budget connector: an MCP server on stdin/stdout for one Claude
+    /// Code session. Read-only tools: budget_status, session_cost,
+    /// usage_summary, model_rates. Claude Code starts and stops it.
+    ///
+    /// Register once for every project:
+    /// claude mcp add --scope user tokenscale -- tokenscale mcp
+    Mcp,
+
+    /// Budget connector: Claude Code hook for the SessionStart and
+    /// UserPromptSubmit events. Reads the hook JSON on stdin and prints
+    /// a short budget notice into the thread's context only when a
+    /// threshold is crossed, plus the session id once per session.
+    /// Never opens the database, never blocks a prompt, always exits 0.
+    ///
+    /// Configure in ~/.claude/settings.json under "hooks", for both
+    /// events: {"hooks": [{"type": "command", "command": "tokenscale hook"}]}
+    Hook {
+        /// Status line spool directory to read, when the status line
+        /// was configured with `--spool-dir`. Defaults to the
+        /// directories the config file resolves to.
+        #[arg(long)]
+        spool_dir: Option<PathBuf>,
+    },
+
     /// One-time data backfills that a schema migration deliberately
     /// leaves to the operator.
     Backfill {
@@ -201,6 +233,21 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // The hook's stdout goes into the thread's context and it must not
+    // fail a prompt, so it too runs before tracing and never errors.
+    if let TopLevelCommand::Hook { spool_dir } = &arguments.command {
+        command_hook(arguments.config.as_deref(), spool_dir.as_deref());
+        return Ok(());
+    }
+
+    // The MCP server's stdout carries protocol messages only, so its
+    // logging goes to stderr.
+    if matches!(arguments.command, TopLevelCommand::Mcp) {
+        initialize_tracing_to_stderr();
+        let config_path = resolve_config_path(arguments.config.as_deref())?;
+        return command_mcp(&config_path).await;
+    }
+
     initialize_tracing();
     let config_path = resolve_config_path(arguments.config.as_deref())?;
 
@@ -221,7 +268,9 @@ async fn main() -> Result<()> {
             command_scan(&config_path, mode).await
         }
         TopLevelCommand::Serve { bind } => command_serve(&config_path, bind).await,
-        TopLevelCommand::Statusline { .. } => unreachable!("handled before tracing setup"),
+        TopLevelCommand::Statusline { .. }
+        | TopLevelCommand::Hook { .. }
+        | TopLevelCommand::Mcp => unreachable!("handled before tracing setup"),
         TopLevelCommand::Backfill { action } => match action {
             BackfillAction::Captures => command_backfill_captures(&config_path).await,
         },
@@ -245,6 +294,19 @@ fn initialize_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_target(false)
+        .init();
+}
+
+/// Tracing for `tokenscale mcp`: stderr only, and `warn` unless
+/// `RUST_LOG` says otherwise, since Claude Code keeps a server's stderr
+/// in its logs and every tool call runs a scan that logs at `info`.
+fn initialize_tracing_to_stderr() {
+    use tracing_subscriber::EnvFilter;
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
+        .with_target(false)
+        .with_ansi(false)
+        .with_writer(std::io::stderr)
         .init();
 }
 
@@ -609,6 +671,22 @@ mode = \"localhost\"
 # unset = embedded copy. The CHARTER's \"local research mode\" power-user
 # workflow points this at a working copy.
 # file = \"/path/to/environmental-factors.toml\"
+
+[budget]
+# Thresholds for the budget connector (`tokenscale mcp`, `tokenscale hook`).
+# A subscription window at or above window_warn_pct is under pressure; at or
+# above window_critical_pct it is nearly gone.
+# window_warn_pct = 70
+# window_critical_pct = 90
+# Session cost (Claude Code's list-price estimate, USD) at which the hook
+# speaks, and again at each doubling. 0 turns it off.
+# session_cost_warn_usd = 25
+# One sentence of your operating policy, repeated in budget advice.
+# policy_note = \"Stay inside the subscription; metered API spend needs sign-off.\"
+# How old the last scan may be, in seconds, before `tokenscale mcp` scans
+# itself. Keep above [ingest].scan_interval_seconds so a running
+# `tokenscale serve` always satisfies it.
+# scan_floor_seconds = 120
 "
     .to_owned()
 }
@@ -787,6 +865,104 @@ fn command_statusline(spool_dir_override: Option<&std::path::Path>) {
     }
 
     println!("{}", render_status_line(&snapshot, &chrono::Local));
+}
+
+fn budget_thresholds(config: &Config) -> BudgetThresholds {
+    BudgetThresholds {
+        window_warn_pct: config.budget.window_warn_pct,
+        window_critical_pct: config.budget.window_critical_pct,
+        session_cost_warn_usd: (config.budget.session_cost_warn_usd > 0.0)
+            .then_some(config.budget.session_cost_warn_usd),
+        policy_note: config
+            .budget
+            .policy_note
+            .clone()
+            .filter(|note| !note.trim().is_empty()),
+    }
+}
+
+/// Implementation of `tokenscale hook`.
+///
+/// Contract with Claude Code: exit 0 whatever happens (exit 2 would
+/// block the user's prompt), and print either nothing or one JSON
+/// object. A config file that fails to load degrades to defaults.
+fn command_hook(config_override: Option<&std::path::Path>, spool_dir_override: Option<&std::path::Path>) {
+    use std::io::Read;
+
+    let mut input = String::new();
+    if std::io::stdin().read_to_string(&mut input).is_err() {
+        return;
+    }
+    let config = resolve_config_path(config_override)
+        .and_then(|path| Config::load_or_default(&path))
+        .unwrap_or_default();
+    let statusline_spool_dirs = match spool_dir_override {
+        Some(spool_dir) => vec![spool_dir.to_path_buf()],
+        None => config.effective_statusline_spool_dirs().unwrap_or_default(),
+    };
+    let settings = HookSettings {
+        statusline_spool_dirs,
+        thresholds: budget_thresholds(&config),
+    };
+    if let Some(output) = run_hook(&input, &settings, chrono::Utc::now()) {
+        println!("{output}");
+    }
+}
+
+/// Implementation of `tokenscale mcp`.
+async fn command_mcp(config_path: &std::path::Path) -> Result<()> {
+    let config = Config::load_or_default(config_path)?;
+    let database_path = config.effective_database_path()?;
+    let database = open_database_or_refuse(&database_path).await?;
+
+    // Costs come from the `pricing` table, which `serve` fills at
+    // startup. Someone who only scans never ran that, so the connector
+    // syncs it too, under the same refusals `serve` applies.
+    let pricing = load_pricing(&config)?;
+    if pricing.is_review_pending() || pricing.has_seed_markers() {
+        anyhow::bail!(
+            "pricing.toml is not production-verified (file_status = {:?}, or a row carries a \
+             seed marker). Refusing to report costs from unverified prices; see `tokenscale \
+             serve` for the full explanation.",
+            pricing.file_status,
+        );
+    }
+    let alias_conflicts = pricing.alias_conflicts();
+    if !alias_conflicts.is_empty() {
+        anyhow::bail!(
+            "pricing.toml maps an alias that is also a model row key ({}).",
+            alias_conflicts.join(", ")
+        );
+    }
+    sync_pricing(&database, &pricing)
+        .await
+        .context("syncing pricing into the database")?;
+
+    let source = LocalSource::new(
+        database,
+        pricing,
+        LocalSourceSettings {
+            claude_code_roots: config.effective_claude_code_roots()?,
+            capture_raw_payloads: config.ingest.store_raw,
+            statusline_spool_dirs: config.effective_statusline_spool_dirs()?,
+            scan_floor: std::time::Duration::from_secs(config.budget.scan_floor_seconds),
+        },
+    );
+    let context = ToolContext {
+        project_dir: std::env::var("CLAUDE_PROJECT_DIR")
+            .ok()
+            .filter(|dir| !dir.is_empty()),
+        thresholds: budget_thresholds(&config),
+        now: chrono::Utc::now(),
+    };
+    let server = McpServer::new(source, context);
+    server
+        .serve(
+            tokio::io::BufReader::new(tokio::io::stdin()),
+            tokio::io::stdout(),
+        )
+        .await
+        .context("serving MCP over stdio")
 }
 
 /// Implementation of `tokenscale backfill captures`.
