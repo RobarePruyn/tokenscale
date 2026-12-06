@@ -42,6 +42,7 @@ pub async fn recent_handler(
     let clamped_limit = raw_limit.min(MAX_LIMIT);
 
     let rows = recent_sessions(&state.database, clamped_limit).await?;
+    let cwd_resolver = state.cwd_resolver.current();
     let rows = rows
         .into_iter()
         .map(|row| SessionRow {
@@ -52,7 +53,7 @@ pub async fn recent_handler(
             project_id: row
                 .project_id
                 .as_ref()
-                .map(|raw| state.cwd_resolver.resolve(raw).to_owned()),
+                .map(|raw| cwd_resolver.resolve(raw).to_owned()),
             first_event_at: row.first_event_at,
             last_event_at: row.last_event_at,
             event_count: row.event_count,

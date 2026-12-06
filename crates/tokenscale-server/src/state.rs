@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tokenscale_core::{EnvironmentalFactorsFile, PricingFile};
 use tokenscale_store::Database;
 
-use crate::cwd_resolver::CwdResolver;
+use crate::cwd_resolver::{CwdResolver, SharedCwdResolver};
 use crate::notices::DismissalStore;
 
 #[derive(Clone)]
@@ -35,12 +35,13 @@ pub struct AppState {
     /// v0.1.11 pricing-correction notice). See `notices` module.
     pub dismissal_store: Arc<DismissalStore>,
     /// cwd → git toplevel resolver (granular-attribution Phase 1B-i,
-    /// v0.1.15). Built at startup via `cwd_resolver::build_resolver_from_db`,
-    /// `Arc`'d for cheap clone per request. The resolver is fixed for
-    /// the lifetime of the server process — a `tokenscale serve` restart
-    /// picks up new cwds and re-resolves projects that have moved on
-    /// disk. See `docs/roadmap-1b-cwd-resolution.md` § D1.
-    pub cwd_resolver: Arc<CwdResolver>,
+    /// v0.1.15). Starts as whatever `new` was given (an empty resolver
+    /// in `serve`) and is replaced when the background build finishes
+    /// (v0.1.29, Issue #16). Handlers call `.current()` once per
+    /// request. It is not refreshed after that: a `tokenscale serve`
+    /// restart picks up new cwds and re-resolves projects that have
+    /// moved on disk. See `docs/roadmap-1b-cwd-resolution.md` § D1.
+    pub cwd_resolver: SharedCwdResolver,
 }
 
 impl AppState {
@@ -59,7 +60,7 @@ impl AppState {
             factors,
             inference_region,
             dismissal_store,
-            cwd_resolver,
+            cwd_resolver: SharedCwdResolver::new(cwd_resolver),
         }
     }
 }

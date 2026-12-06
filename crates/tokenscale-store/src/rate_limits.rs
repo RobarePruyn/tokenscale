@@ -30,7 +30,7 @@ pub async fn insert_rate_limit_readings(
     if readings.is_empty() {
         return Ok(0);
     }
-    let mut transaction = database.pool().begin().await?;
+    let mut transaction = database.begin_write().await?;
     let mut inserted = 0usize;
     for reading in readings {
         let result = sqlx::query(INSERT_SQL)

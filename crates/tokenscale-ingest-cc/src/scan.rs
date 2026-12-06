@@ -145,12 +145,12 @@ async fn run_scan_over_files(
     // indexes). Surfaces upstream schema drift cheaply.
     summary.tool_use_orphans = count_tool_use_orphans(database, SOURCE_KIND).await?;
 
-    // v0.1.18 / Phase 2: run commit extraction over every Bash
-    // tool_use for the source. Operates on the already-inserted rows
-    // so it sees both new-this-scan and pre-existing tool_uses;
-    // INSERT OR IGNORE keeps re-runs idempotent. The per-cwd
-    // resolution cache inside process_session_commits keeps the git
-    // rev-parse shellouts bounded to one per unique cwd.
+    // v0.1.18 / Phase 2: commit extraction. Since v0.1.29 it reads
+    // only the Bash tool_uses (and results) that arrived since the
+    // previous pass, tracked by a high-water mark in the database, so
+    // a scan that ingested nothing does no extraction work. The first
+    // pass after a `--rescan`, a `--rebuild`, or an extraction-rule
+    // change reads everything.
     let commit_summary = process_session_commits(database, SOURCE_KIND).await?;
     summary.session_commits_inserted = commit_summary.session_commits_inserted;
     debug!(?commit_summary, "session_commits processed");

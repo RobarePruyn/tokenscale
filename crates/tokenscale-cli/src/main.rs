@@ -43,7 +43,8 @@ use tokenscale_server::{serve, AppState};
 use tokenscale_store::{
     audit_pricing_launch_dates, clear_file_state_for_source, delete_events_for_source,
     delete_file_snapshots_for_source, delete_session_commits_for_source,
-    delete_tool_results_for_source, delete_tool_uses_for_source, sync_environmental_factors,
+    delete_tool_results_for_source, delete_tool_uses_for_source,
+    reset_commit_extraction_progress, sync_environmental_factors,
     sync_pricing, Database, PricingLaunchDateAuditRow, StoreError,
 };
 
@@ -514,35 +515,26 @@ async fn command_serve(config_path: &std::path::Path, bind_override: Option<Stri
     ));
 
     // cwd → git toplevel resolver (granular-attribution Phase 1B-i,
-    // v0.1.15). Built from the DB's distinct project_ids at startup.
-    // Sub-second on typical event counts; runs sequentially because
-    // the maintainer's data has 16 distinct cwds and the parallelism
-    // win is negligible at that scale. Resolution failures fall back
-    // to raw cwd — the dashboard renders the raw path same as
-    // pre-v0.1.15. See docs/roadmap-1b-cwd-resolution.md § D1.
-    let cwd_resolver = tokenscale_server::cwd_resolver::build_resolver_from_db(&database)
-        .await
-        .context("building cwd → git toplevel resolver")?;
-    info!(
-        raw_cwd_count = cwd_resolver.raw_cwd_count(),
-        resolved_project_count = cwd_resolver.resolved_project_count(),
-        "built cwd resolver",
+    // v0.1.15). The server starts with an empty resolver and the real
+    // one is built in the background, so the listener binds at once
+    // (v0.1.29, Issue #16: a git probe waiting on a macOS privacy prompt
+    // used to keep the port closed). Until the build lands, project
+    // names show as raw paths, the pre-v0.1.15 behavior. Resolution
+    // failures fall back to raw cwd the same way. See
+    // docs/roadmap-1b-cwd-resolution.md § D1.
+    let app_state = AppState::new(
+        database.clone(),
+        pricing,
+        factors,
+        inference_region,
+        dismissal_store,
+        Arc::new(tokenscale_server::cwd_resolver::CwdResolver::empty()),
     );
-    let cwd_resolver = Arc::new(cwd_resolver);
+    let resolver_handle = spawn_cwd_resolver_build(database, app_state.cwd_resolver.clone());
 
-    let serve_result = serve(
-        AppState::new(
-            database,
-            pricing,
-            factors,
-            inference_region,
-            dismissal_store,
-            cwd_resolver,
-        ),
-        bind_address,
-    )
-    .await;
+    let serve_result = serve(app_state, bind_address).await;
 
+    resolver_handle.abort();
     // Best-effort task teardown — abort then ignore. The OS would clean
     // up regardless when the process exits, but explicit abort means
     // tests and graceful-shutdown flows don't leak the task.
@@ -550,6 +542,32 @@ async fn command_serve(config_path: &std::path::Path, bind_override: Option<Stri
         handle.abort();
     }
     serve_result
+}
+
+/// Build the cwd resolver in the background and put it in force when it
+/// is ready. Never fails the server: on error the empty resolver stays
+/// and project names show as raw paths.
+fn spawn_cwd_resolver_build(
+    database: Database,
+    shared_resolver: tokenscale_server::cwd_resolver::SharedCwdResolver,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        match tokenscale_server::cwd_resolver::build_resolver_from_db(&database).await {
+            Ok(resolver) => {
+                info!(
+                    raw_cwd_count = resolver.raw_cwd_count(),
+                    resolved_project_count = resolver.resolved_project_count(),
+                    elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "built cwd resolver",
+                );
+                shared_resolver.replace(resolver);
+            }
+            Err(error) => {
+                warn!(?error, "could not build the cwd resolver; project names stay unresolved");
+            }
+        }
+    })
 }
 
 /// Spawn the auto-scan loop. Returns `None` (no task) when
@@ -770,6 +788,12 @@ async fn command_scan(config_path: &std::path::Path, mode: ScanMode) -> Result<(
         let cleared = clear_file_state_for_source(&database, CLAUDE_CODE_SOURCE)
             .await
             .context("clearing file_state for rescan")?;
+        // Re-parsing every file is also the moment to re-read every
+        // Bash tool_use for commits (the pre-v0.1.29 behavior on each
+        // scan), so a rescan repairs anything an incremental pass missed.
+        reset_commit_extraction_progress(&database, CLAUDE_CODE_SOURCE)
+            .await
+            .context("resetting commit extraction progress for rescan")?;
         info!(
             cleared_file_state_rows = cleared,
             "--rescan: file_state for source={CLAUDE_CODE_SOURCE} cleared; every file will be re-parsed"

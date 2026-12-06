@@ -1,6 +1,7 @@
 //! cwd → git toplevel resolution (granular-attribution Phase 1B-i, v0.1.15).
 //!
-//! Built at server startup. Enumerates the distinct `events.project_id`
+//! Built in the background right after server startup (the listener
+//! binds first; see [`SharedCwdResolver`]). Enumerates the distinct `events.project_id`
 //! values currently in the DB (each one a raw `cwd` string captured by
 //! the CC JSONL parser), shells out `git -C <cwd> rev-parse
 //! --show-toplevel` against each, and builds an in-memory bidirectional
@@ -23,9 +24,10 @@
 //! to the main worktree path) is a one-line future addition.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, RwLock};
 use tokenscale_core::resolve_to_git_toplevel;
 use tokenscale_store::{list_projects_with_totals, Database, Result as StoreResult, ALL_PROVIDERS};
-use tracing::info;
+use tracing::{info, warn};
 
 /// Bidirectional mapping between raw `cwd` strings and resolved git
 /// toplevels.
@@ -103,9 +105,54 @@ impl CwdResolver {
     }
 }
 
+/// The resolver the request handlers read, replaceable while the
+/// server runs.
+///
+/// The server starts with an empty resolver (every cwd resolves to
+/// itself) and swaps in the real one when the background build
+/// finishes. Until v0.1.29 the build ran before the listener bound, so
+/// one git probe that never returned kept the port closed (Issue #16).
+/// Handlers take a snapshot with [`SharedCwdResolver::current`] and use
+/// it for the whole request, so one response never mixes two maps.
+#[derive(Debug, Clone, Default)]
+pub struct SharedCwdResolver {
+    inner: Arc<RwLock<Arc<CwdResolver>>>,
+}
+
+impl SharedCwdResolver {
+    #[must_use]
+    pub fn new(resolver: Arc<CwdResolver>) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(resolver)),
+        }
+    }
+
+    /// The resolver in force right now.
+    #[must_use]
+    pub fn current(&self) -> Arc<CwdResolver> {
+        // A poisoned lock only means a writer panicked mid-swap; the
+        // stored Arc is still whole, so keep serving it.
+        match self.inner.read() {
+            Ok(guard) => Arc::clone(&guard),
+            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        }
+    }
+
+    /// Put a newly built resolver in force.
+    pub fn replace(&self, resolver: CwdResolver) {
+        let resolver = Arc::new(resolver);
+        match self.inner.write() {
+            Ok(mut guard) => *guard = resolver,
+            Err(poisoned) => *poisoned.into_inner() = resolver,
+        }
+    }
+}
+
 /// Build the resolver by enumerating distinct cwds from the DB and
-/// shelling out `git rev-parse --show-toplevel` against each. Runs at
-/// server startup, before the HTTP listener binds.
+/// shelling out `git rev-parse --show-toplevel` against each. Each
+/// probe is time-limited (`tokenscale_core::GIT_PROBE_TIMEOUT`), and the
+/// probes run on the blocking thread pool, so a slow one neither stalls
+/// the async runtime nor runs forever.
 ///
 /// On any per-cwd resolution failure, falls back to raw — the
 /// dashboard's pre-v0.1.15 behavior. Resolution failures are logged at
@@ -132,7 +179,15 @@ pub async fn build_resolver_from_db(database: &Database) -> StoreResult<CwdResol
     .await?;
 
     let raw_cwds: Vec<String> = projects.into_iter().map(|p| p.project_id).collect();
-    Ok(build_resolver_from_raw_cwds(&raw_cwds))
+    match tokio::task::spawn_blocking(move || build_resolver_from_raw_cwds(&raw_cwds)).await {
+        Ok(resolver) => Ok(resolver),
+        Err(join_error) => {
+            // The build panicked or the runtime is shutting down. An
+            // empty resolver is the documented safe default.
+            warn!(error = %join_error, "cwd resolver build did not finish; project names stay unresolved");
+            Ok(CwdResolver::empty())
+        }
+    }
 }
 
 /// Pure-function form of the resolver build, factored out so tests
@@ -193,6 +248,26 @@ mod tests {
             .expect("git init");
         assert!(status.success(), "git init failed");
         base.canonicalize().expect("canonicalize temp dir")
+    }
+
+    #[test]
+    fn shared_resolver_starts_empty_and_serves_the_replacement() {
+        let shared = SharedCwdResolver::default();
+        assert_eq!(shared.current().resolve("/raw"), "/raw");
+        let before = shared.current();
+
+        let mut forward = HashMap::new();
+        forward.insert("/raw".to_owned(), "/resolved".to_owned());
+        let mut reverse: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        reverse.entry("/resolved".to_owned()).or_default().insert("/raw".to_owned());
+        shared.replace(CwdResolver { forward, reverse });
+
+        assert_eq!(shared.current().resolve("/raw"), "/resolved");
+        // A snapshot taken before the swap is unchanged, so a request
+        // in flight keeps one consistent map.
+        assert_eq!(before.resolve("/raw"), "/raw");
+        // Clones share the same slot.
+        assert_eq!(shared.clone().current().resolve("/raw"), "/resolved");
     }
 
     #[test]

@@ -58,7 +58,7 @@ pub async fn insert_billing_charges(
     }
 
     let now = Utc::now().to_rfc3339();
-    let mut transaction = database.pool().begin().await?;
+    let mut transaction = database.begin_write().await?;
 
     // sqlx doesn't support parameter binding for executing many INSERTs
     // in a single round trip with conditional return values, so we

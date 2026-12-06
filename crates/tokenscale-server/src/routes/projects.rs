@@ -69,9 +69,10 @@ pub async fn list_handler(
     // BTreeMap for deterministic output ordering; the frontend
     // re-sorts by total_tokens descending for display, but a stable
     // server-side ordering helps caching and snapshot tests.
+    let cwd_resolver = state.cwd_resolver.current();
     let mut aggregated: BTreeMap<String, ProjectSummary> = BTreeMap::new();
     for row in rows {
-        let resolved = state.cwd_resolver.resolve(&row.project_id).to_owned();
+        let resolved = cwd_resolver.resolve(&row.project_id).to_owned();
         let entry = aggregated.entry(resolved.clone()).or_insert(ProjectSummary {
             project_id: resolved,
             event_count: 0,

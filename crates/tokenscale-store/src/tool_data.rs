@@ -69,7 +69,7 @@ pub async fn insert_tool_data(
         return Ok(ToolDataInsertSummary::default());
     }
 
-    let mut transaction = database.pool().begin().await?;
+    let mut transaction = database.begin_write().await?;
     let mut summary = ToolDataInsertSummary::default();
 
     for tu in tool_uses {

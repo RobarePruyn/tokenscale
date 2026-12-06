@@ -10,6 +10,23 @@ Newest releases on top. Unreleased changes accumulate under `## Unreleased`.
 
 ---
 
+## v0.1.29, 2026-12-06
+
+**Three fixes to scanning and service startup**, found while bringing the budget connector up on a real machine (Issues #14, #15, #16). No schema change and no migration.
+
+- **`serve` no longer hangs on a macOS privacy prompt (#16).** The server probes each project directory with `git rev-parse` to group sessions by repository. On macOS, a probe of Documents, Desktop, Downloads, iCloud Drive, a cloud-storage folder or an external drive blocks until someone answers a consent dialog, and after an upgrade the service sat for over two hours with its port closed. Now each probe is stopped after 3 seconds and logged at WARN with the directory's name, the listener binds before any probe runs, and no probe runs while a database write lock is held. Until the probes finish (normally well under a second), project names show as raw paths. A directory whose probe timed out stays a raw path until the next restart.
+- **Two scans at once no longer fail with `database is locked` (#14).** Every write transaction now starts with `BEGIN IMMEDIATE`, so a second writer waits its turn (up to SQLite's 5 second busy timeout) and no longer fails the moment another process commits. A manual `tokenscale scan` beside a running `serve` is safe. Opening the database also stops writing when it has nothing to record, so `tokenscale mcp` starts while another process is writing.
+- **Incremental scans are about 20 times faster on a large database (#15).** Every scan used to re-read every Bash tool use ever ingested to look for commits. It now keeps a high-water mark and reads only what arrived since the last scan. On a 132,000-event database a scan with one changed transcript went from 8.7 seconds to 0.3 to 0.5 seconds, and a scan with nothing changed takes 0.2 seconds. `serve` pays this once a minute. `scan --rescan` and `scan --rebuild` still read everything, and so does the first scan after this upgrade.
+- **Commits whose result arrived late now get their SHA.** A scan that ran while `git commit` was still executing recorded the commit with no SHA and never revisited it. The row is now completed when the result is ingested. A row that already has a SHA is never rewritten.
+
+**Schema: none.** The high-water mark is one row in the existing `_tokenscale_meta` table. Older binaries ignore it, so going back to v0.1.28 needs nothing; the forward-only rule from v0.1.27 is unchanged.
+
+**Release gate (real-database smoke, on a copy):** scan timings as above, measured against v0.1.28 on the same data; `session_commits` compared row by row between the new incremental path and v0.1.28's full pass, 2,651 rows, zero differences; two `scan --rescan` processes run at once against one database both finished with no lock error and `quick_check` ok; with a stand-in `git` that never returns, the server answered on its port 0.02 seconds after start and `tokenscale mcp` and `tokenscale scan` both worked against the same database meanwhile.
+
+**Not verified:** the timeout against a real macOS privacy prompt (the smoke used a stand-in that hangs the same way), and whether macOS asks again on every upgrade.
+
+---
+
 ## v0.1.28, 2026-12-05
 
 **Budget connector, phase 2: the connector.** Second of four phases in `docs/roadmap-budget-connector.md` (D4 through D12 signed off 2026-12-05). A running Claude Code thread can now ask what the subscription has left and what its work is costing. No schema change and no migration in this release.

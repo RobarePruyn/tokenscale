@@ -38,7 +38,7 @@ pub use billing::{
     parse_stripe_csv, BillingCategory, BillingCharge, BillingParseError,
 };
 pub use commit::{RecoverySource, SessionCommit};
-pub use cwd::resolve_to_git_toplevel;
+pub use cwd::{probe_git_toplevel, resolve_to_git_toplevel, GitProbe, GIT_PROBE_TIMEOUT};
 pub use error::{CoreError, Result};
 pub use event::{Event, EventCaptures, SourceKind};
 pub use factors::{

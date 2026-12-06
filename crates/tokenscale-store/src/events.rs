@@ -88,7 +88,7 @@ pub async fn insert_events(database: &Database, events: &[Event]) -> Result<Inse
         return Ok(InsertSummary::default());
     }
 
-    let mut transaction = database.pool().begin().await?;
+    let mut transaction = database.begin_write().await?;
     let mut summary = InsertSummary::default();
 
     for (index, event) in events.iter().enumerate() {

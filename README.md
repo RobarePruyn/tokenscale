@@ -108,6 +108,8 @@ brew services info  tokenscale-cli   # check status
 
 Logs land in `$(brew --prefix)/var/log/tokenscale.log`. Homebrew does not rotate them (Issue #9). Formulae installed before 2026-10-07 carry an older service block that restarts on every exit; run `brew update && brew reinstall tokenscale-cli` once to pick up the current one.
 
+**macOS privacy prompts.** tokenscale runs `git` in each directory a session was started from, to group sessions by repository. If any of those directories is under Documents, Desktop, Downloads, iCloud Drive, a cloud-storage folder or an external drive, macOS asks whether tokenscale may access it, and may ask again after an upgrade. Allow or deny as you prefer: a denied or unanswered location only means sessions there are listed by their raw path. Since v0.1.29 the service does not wait on these prompts; it logs a warning naming the directory. Grant access later in System Settings, Privacy & Security, Files and Folders, then run `brew services restart tokenscale-cli`.
+
 ### Linux — `systemd` (user unit)
 
 Drop the following at `~/.config/systemd/user/tokenscale.service`:

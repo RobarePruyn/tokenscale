@@ -82,7 +82,7 @@ pub async fn apply_captures_backfill(
     updates: &[(i64, EventCaptures)],
     cursor: i64,
 ) -> Result<u64> {
-    let mut transaction = database.pool().begin().await?;
+    let mut transaction = database.begin_write().await?;
     let mut rows_changed = 0u64;
     for (event_id, captures) in updates {
         let result = sqlx::query(

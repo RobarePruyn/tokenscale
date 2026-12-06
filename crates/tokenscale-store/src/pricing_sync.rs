@@ -49,7 +49,7 @@ pub async fn sync_pricing(
     pricing_file: &PricingFile,
 ) -> Result<PricingSyncSummary> {
     let mut summary = PricingSyncSummary::default();
-    let mut transaction = database.pool().begin().await?;
+    let mut transaction = database.begin_write().await?;
 
     // Full replacement — pricing.toml is canonical, as in factors_sync.
     sqlx::query("DELETE FROM pricing")

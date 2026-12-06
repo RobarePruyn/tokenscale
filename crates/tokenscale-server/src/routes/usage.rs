@@ -410,7 +410,7 @@ pub async fn daily_handler(
     // SQL groups by raw events.project_id.
     let expanded_projects = expand_project_filter_via_resolver(
         &resolved.projects,
-        &state.cwd_resolver,
+        &state.cwd_resolver.current(),
     );
     let impact_rows = aggregate_impact_by_bucket(
         &state.database,
@@ -803,10 +803,13 @@ pub async fn sessions_handler(
         fallback_pue: state.factors.effective_fallback_pue(),
         fallback_wue_l_per_kwh: state.factors.effective_fallback_wue_l_per_kwh(),
     };
+    // One resolver snapshot for the whole request, so the filter
+    // expansion and the displayed names come from the same map.
+    let cwd_resolver = state.cwd_resolver.current();
     // v0.1.15 1B-i: same project-filter expansion as daily_handler.
     let expanded_projects = expand_project_filter_via_resolver(
         &resolved.projects,
-        &state.cwd_resolver,
+        &cwd_resolver,
     );
     let rows: Vec<SessionSummaryRow> = list_sessions_with_totals(
         &state.database,
@@ -866,7 +869,7 @@ pub async fn sessions_handler(
             // The session's underlying events still carry raw cwd in
             // events.project_id; the API exposes the resolved name.
             let resolved_project_id = row.project_id.as_ref().map(|raw| {
-                state.cwd_resolver.resolve(raw).to_owned()
+                cwd_resolver.resolve(raw).to_owned()
             });
             SessionRow {
                 session_id: row.session_id,

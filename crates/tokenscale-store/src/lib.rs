@@ -79,7 +79,8 @@ pub use tool_data::{
 };
 pub use commit_data::{
     count_session_commits, delete_session_commits_for_source, list_session_commits,
-    parse_recovery_source, process_session_commits, SessionCommitInsertSummary, SessionCommitRow,
+    parse_recovery_source, process_session_commits, reset_commit_extraction_progress,
+    SessionCommitInsertSummary, SessionCommitRow, COMMIT_EXTRACTOR_VERSION,
 };
 pub use commit_extract::{
     extract_cd_target, extract_session_commit, extract_sha, is_amend_command,
@@ -119,6 +120,55 @@ mod tests {
             raw: None,
             captures: tokenscale_core::EventCaptures::default(),
         }
+    }
+
+    /// Issue #14. Two processes scanning one database: each batch reads
+    /// (the uuid pre-check) and then writes inside one transaction. With
+    /// a deferred `BEGIN` the loser of a race failed at once with
+    /// "database is locked"; with `BEGIN IMMEDIATE` it waits its turn.
+    /// Two `Database` handles on one file stand in for two processes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_writers_on_one_file_both_finish() -> Result<()> {
+        const BATCHES: usize = 60;
+        const PER_BATCH: usize = 20;
+
+        let path = std::env::temp_dir().join(format!(
+            "tokenscale-two-writers-{}-{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let first = Database::open(&path).await?;
+        let second = Database::open(&path).await?;
+
+        let writer = |database: Database, name: &'static str| async move {
+            for batch in 0..BATCHES {
+                let events: Vec<Event> = (0..PER_BATCH)
+                    .map(|index| Event {
+                        request_id: Some(format!("req-{name}-{batch}-{index}")),
+                        uuid: Some(format!("uuid-{name}-{batch}-{index}")),
+                        ..sample_event()
+                    })
+                    .collect();
+                insert_events(&database, &events).await?;
+                tokio::task::yield_now().await;
+            }
+            Ok::<(), StoreError>(())
+        };
+
+        let left = tokio::spawn(writer(first.clone(), "left"));
+        let right = tokio::spawn(writer(second.clone(), "right"));
+        left.await.expect("left writer task")?;
+        right.await.expect("right writer task")?;
+
+        assert_eq!(
+            count_events(&first).await?,
+            i64::try_from(2 * BATCHES * PER_BATCH).unwrap()
+        );
+        drop((first, second));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        Ok(())
     }
 
     #[tokio::test]

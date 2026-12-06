@@ -44,7 +44,7 @@ pub async fn sync_environmental_factors(
     factors_file: &EnvironmentalFactorsFile,
 ) -> Result<FactorsSyncSummary> {
     let mut summary = FactorsSyncSummary::default();
-    let mut transaction = database.pool().begin().await?;
+    let mut transaction = database.begin_write().await?;
 
     // Full replacement — the file is canonical in Phase 1.
     sqlx::query("DELETE FROM env_factors")

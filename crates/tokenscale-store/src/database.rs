@@ -81,6 +81,23 @@ impl Database {
         &self.pool
     }
 
+    /// Begin a transaction that will write.
+    ///
+    /// Issues `BEGIN IMMEDIATE`, which takes SQLite's write lock at
+    /// once. A second writer then waits on the busy timeout (sqlx's
+    /// default, 5 seconds) for its turn. With a plain deferred `BEGIN`,
+    /// a transaction that reads and then writes fails outright with
+    /// `SQLITE_BUSY` (code 5, "database is locked") when another
+    /// connection commits between the read and the first write, and the
+    /// busy timeout does not apply to that case (Issue #14). Every write
+    /// transaction in this crate goes through here.
+    ///
+    /// Keep the transaction short and do no slow work inside it (no
+    /// subprocesses, no file IO): other writers are waiting.
+    pub async fn begin_write(&self) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+    }
+
     /// Where the migrations live, relative to this crate's manifest. Exposed
     /// for tooling that wants to point `sqlx-cli` at the same directory.
     #[must_use]
@@ -133,6 +150,12 @@ async fn read_migrated_by(pool: &SqlitePool) -> Option<String> {
 }
 
 async fn record_migrated_by(pool: &SqlitePool) -> Result<()> {
+    // Opening is the common case and usually changes nothing. Skipping
+    // the write then means a read-mostly process (`tokenscale mcp`) can
+    // open the database while another process holds the write lock.
+    if read_migrated_by(pool).await.as_deref() == Some(BINARY_VERSION) {
+        return Ok(());
+    }
     sqlx::query(
         "INSERT INTO _tokenscale_meta (key, value, updated_at) VALUES (?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
