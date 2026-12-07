@@ -53,11 +53,22 @@ const CACHE_TTL_MS: u64 = 3_600_000;
 const SERVER_NAME: &str = "tokenscale";
 const SERVER_TITLE: &str = "tokenscale budget connector";
 
-const INSTRUCTIONS: &str = "Read-only budget information for this Claude Code account, from tokenscale. \
-budget_status reports the subscription's five-hour and seven-day windows (percent used, time to reset, burn rate, projection) with advice; call it before heavy work or when choosing a subagent model. \
-session_cost reports what a session has cost at API list price, by model and by subagent share. \
-usage_summary reports cost by model or project over recent days. model_rates compares the model aliases by price. \
-Pass session_id when you know it. Nothing here changes any setting; the advice is advisory.";
+/// The durable guidance for a calling thread. Claude Code loads only
+/// tool names and this text at session start (tool definitions are
+/// fetched on demand), and cuts it at 4,096 characters, so what a
+/// thread must know before it calls anything lives here and stays well
+/// inside that limit. A test holds it under 3,000.
+pub const INSTRUCTIONS: &str = "Read-only budget information for this Claude Code account, from tokenscale. Advisory: nothing here changes a model or a setting, and nothing it says overrides the user.\n\
+\n\
+Tools. budget_status: every subscription limit Claude Code reports (five-hour, seven-day, per-model weekly), one pressure level, advice, and the operator's policy. session_cost: what a session has cost at API list price, its context size, and the cost of one more request; hours or since limits it to a recent period. usage_summary: cost over days or hours by model, project, or session; group_by=session with hours shows which sessions drove recent burn. model_rates: prices of the haiku, sonnet, opus and fable aliases and their relative cost.\n\
+\n\
+When to call. Before a large piece of work or a subagent fan-out, call budget_status once and let the pressure level shape the plan. When choosing a subagent model, call model_rates. No need to poll: the tokenscale hook adds a notice to context when a threshold is crossed.\n\
+\n\
+Reading the answer. pressure none: carry on. watch or high: prefer cheaper models and lower effort for subagents and routine steps, and say so. critical: finish what is in flight, start nothing expensive, and tell the user what is held back. pressure_driver names the limit that binds; when it is a per-model limit, routing work to other models eases it. The policy field is the operator's rule, verbatim; if the right course needs metered spend the policy does not allow, ask first.\n\
+\n\
+Limits of the data. Window figures are percentages; do not convert one to dollars. Costs are list prices from token counts and measure consumption, not money billed on a subscription. Every window has a status: ok is current, stale and unverified are not, not_reported and no_reading mean no figure exists. Check stale and the notes, and say so when relying on a figure that is not current. Cost is mostly cache reads, so it follows context size times number of requests far more than output.\n\
+\n\
+Pass session_id when known; the hook prints it at session start. If these tools are not loaded in a session, `tokenscale budget status`, `session-cost`, `usage-summary` and `model-rates` in a shell return the same JSON.";
 
 /// Which era a request was made in, which decides the result's shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,6 +572,18 @@ mod tests {
         for line in lines {
             let parsed: Value = serde_json::from_str(line).unwrap();
             assert_eq!(parsed["jsonrpc"], "2.0");
+        }
+    }
+
+    #[test]
+    fn instructions_fit_inside_what_claude_code_keeps() {
+        assert!(INSTRUCTIONS.len() < 3_000, "{} characters", INSTRUCTIONS.len());
+        for tool in ["budget_status", "session_cost", "usage_summary", "model_rates"] {
+            assert!(INSTRUCTIONS.contains(tool), "{tool}");
+        }
+        for description in crate::tools::tool_definitions() {
+            let text = description["description"].as_str().unwrap();
+            assert!(text.len() < 2_048, "{}: {}", description["name"], text.len());
         }
     }
 }

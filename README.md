@@ -193,6 +193,7 @@ Notable fields:
 | `ingest.scan_interval_seconds` | How often `tokenscale serve` re-scans in the background. `0` disables auto-scan. | `60` |
 | `ingest.statusline_spool_dirs` | Extra status line spool directories to read, beyond this machine's own. See [Subscription utilization capture](#subscription-utilization-capture). | (unset) |
 | `budget.*` | Thresholds and policy note for the budget connector. See [Budget connector](#budget-connector). | (see section) |
+| `collector.*` | Background reads of Claude Code's usage report. See [Usage report collector](#usage-report-collector). | off |
 | `storage.database_path` | Override the SQLite file location | (auto-detected) |
 | `server.bind` | Address the server binds to | `127.0.0.1:8787` |
 | `auth.mode` | `localhost` (no auth) or `network` (passkey required, Phase 3) | `localhost` |
@@ -277,9 +278,33 @@ Spool file names include the host name, so two machines never write the same fil
 
 If you already have a status line command, keep it: have your script pipe its stdin through `tokenscale statusline >/dev/null` as well, and print what you like.
 
+Two limits of the status line are worth knowing. It runs only in terminal sessions, not in the VS Code extension. And it redraws on timers, repeating what its session last heard, so an idle session's figures can be days old. tokenscale dates each reading by when its session last showed activity and treats a reading whose age it cannot establish as unverified. The usage report collector below has neither limit.
+
+### Usage report collector
+
+Claude Code prints the account's limits when run as `claude -p "/usage"`. That call makes no model request (zero turns, zero tokens, about 3 seconds), works whichever app your sessions run in, and lists limits the status line never shows, such as a per-model weekly limit. `tokenscale collect` runs it once and records the result:
+
+```bash
+tokenscale collect
+```
+
+To have it run on its own, switch it on in the config file:
+
+```toml
+[collector]
+enabled = true
+# claude_path = "~/.local/bin/claude"   # only if it is not found
+```
+
+With that set, `tokenscale serve` reads about every 10 minutes while Claude Code has been in use in the last half hour, the budget hook starts a background read when the last one is more than 5 minutes old (the hook never waits for it), and a budget tool reads first when the last read is more than 2 minutes old.
+
+What the collector does to stay out of the way: it runs the call with hooks and session persistence switched off, so your hooks do not fire and no transcript is written; it works in its own empty directory under `<data dir>/statusline/collector/`; and it checks on every run that the call used no tokens. If a run ever uses one, the collector stops itself and says so in `budget_status` until you run `tokenscale collect --force`. It uses your existing Claude Code login through the `claude` program and reads no token or credential itself.
+
+The format of that report is Claude Code's to change. The collector keeps each raw report it reads, stores the Claude Code version with every reading, and reports a failed read with its reason. It does not fall back to old figures without saying so.
+
 ## Budget connector
 
-With utilization being captured, a Claude Code thread can ask what it has left and what its work is costing, and choose models accordingly. Two optional parts, each useful alone. Both need the status line capture above.
+With utilization being captured, a Claude Code thread can ask what it has left and what its work is costing, and choose models accordingly. Two optional parts, each useful alone. Both need a source of utilization from the section above: the status line, the usage report collector, or both.
 
 **The tools.** `tokenscale mcp` is an MCP server that Claude Code starts with each session. Register it once for every project:
 
@@ -291,12 +316,12 @@ It offers four read-only tools:
 
 | Tool | Answers |
 |---|---|
-| `budget_status` | Both subscription windows: percent used, time to reset, burn rate, projected percent at reset, a pressure level, and advice on subagent model and effort |
-| `session_cost` | What one session has cost at API list price, by model, with the share spent by subagents and any metered fast-mode share |
-| `usage_summary` | Cost and tokens over the last N days, by model or by project |
+| `budget_status` | Every limit Claude Code reports (five-hour, seven-day, per-model weekly): percent used, time to reset, burn rate, projected percent at reset on two bases, which limit binds, a pressure level, and advice on subagent model and effort |
+| `session_cost` | What one session has cost at API list price, by model, with the share spent by subagents, the context size and cost of its latest request, and any metered fast-mode share. `hours` or `since` limits it to a recent period |
+| `usage_summary` | Cost and tokens over the last N days or hours, by model, by project, or by session |
 | `model_rates` | Prices of the `haiku`, `sonnet`, `opus` and `fable` aliases and how many times more each costs than the cheapest, at your own recent token mix |
 
-**The nudge.** `tokenscale hook` puts one short notice into the thread's context when something crosses a threshold: a window passes 70 percent, then 90; a window becomes projected to run out before it resets; or the session passes $25 at list price, and again at each doubling. Each is said once. It also tells the thread its own session id, which the tools use to pick the right session when several share a directory. On every other prompt it prints nothing. Add to `~/.claude/settings.json`:
+**The nudge.** `tokenscale hook` puts one short notice into the thread's context when something crosses a threshold: a window passes 70 percent, then 90; a window becomes projected to run out before it resets; or the session passes $25 at list price, and again at each doubling. Each is said once. It also tells the thread its own session id, which the tools use to pick the right session when several share a directory. On every other prompt it prints nothing. A reading whose age is unknown never triggers a notice. Add to `~/.claude/settings.json`:
 
 ```json
 {
@@ -307,7 +332,18 @@ It offers four read-only tools:
 }
 ```
 
-The hook reads only the status line's small state files, takes about 4 ms, and always exits 0, so it cannot block or delay a prompt. If your status line uses `--spool-dir`, give the hook the same flag.
+The hook reads only the small state files the status line and the collector write, takes about 6 ms, and always exits 0, so it cannot block or delay a prompt. If your status line uses `--spool-dir`, give the hook the same flag.
+
+**From a shell.** A session that does not have the tools loaded can get the same JSON from the command line:
+
+```bash
+tokenscale budget status --session-id <id>
+tokenscale budget session-cost --session-id <id> --hours 6
+tokenscale budget usage-summary --hours 24 --group-by session
+tokenscale budget model-rates
+```
+
+Add `--json` after `budget` for one compact line.
 
 Thresholds, and a sentence of your own policy to repeat in the advice, go under `[budget]` in the config file:
 
@@ -324,7 +360,9 @@ What to expect from it:
 - **It advises and never acts.** Nothing here switches a model or changes a setting.
 - **Percentages, not dollars, for the windows.** Anthropic reports a window only as a percentage. Costs elsewhere are API list price, the unit for comparing models and sessions, not what a subscription bills.
 - **Projections are simple.** They hold the recent burn rate (or, without enough history, the window's average rate) to the reset, and say which. Each carries a confidence.
-- **Utilization is account-wide.** Usage on claude.ai, or on a machine without the status line, moves the percentages without the connector seeing why.
+- **Every window says how current it is.** A window's `status` is `ok` only when its figure is known to be at most 15 minutes old. Otherwise it says `stale`, `unverified`, `not_reported` or `no_reading`, with the reason.
+- **Utilization is account-wide.** Usage on claude.ai, or on a machine tokenscale does not read, moves the percentages without the connector seeing why.
+- **Other caps may exist.** The connector reports the limits its sources show. It reports whether extra usage is switched on, and no spending figure for it.
 - **Usage figures are as fresh as the last scan.** With `tokenscale serve` running they are at most about a minute old. Without it, the connector runs a scan itself when the last one is more than `budget.scan_floor_seconds` old, which can take several seconds on a large database.
 
 ## Building from source

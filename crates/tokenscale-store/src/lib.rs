@@ -43,7 +43,8 @@ pub use billing::{
     sum_billing_charges_in_window, BillingChargeInsertSummary, BillingChargeRow,
 };
 pub use budget_queries::{
-    rate_limit_history, session_last_event_at, usage_cost_rows, UsageCostRow, UsageFilter,
+    rate_limit_history, session_last_event_at, session_latest_request, session_project_rows,
+    usage_cost_rows, LatestRequestRow, SessionProjectRow, UsageCostRow, UsageFilter,
     UsageGroupBy, WindowHistoryPoint,
 };
 pub use captures_backfill::{
@@ -69,7 +70,8 @@ pub use queries::{
     RecentSessionRow, UsageByModelRow, ALL_PROVIDERS,
 };
 pub use rate_limits::{
-    count_rate_limit_snapshots, insert_rate_limit_readings, latest_rate_limit_readings,
+    count_rate_limit_snapshots, insert_rate_limit_readings, insert_usage_report_capture,
+    latest_rate_limit_readings,
 };
 pub use sessions_query::{list_sessions_with_totals, SessionSummaryRow, DEFAULT_SESSION_LIMIT};
 pub use tool_data::{

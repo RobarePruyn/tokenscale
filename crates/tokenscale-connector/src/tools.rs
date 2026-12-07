@@ -7,17 +7,21 @@
 //! comparing models and sessions, not what a subscriber is billed.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Map, Value};
 
+use tokenscale_core::rate_limit::{WINDOW_FIVE_HOUR, WINDOW_SEVEN_DAY};
+use tokenscale_core::RateLimitReading;
+
 use crate::budget::{
-    assess_window, overall_pressure, recommend, round_to, BudgetThresholds, Pressure,
-    WindowAssessment, REGIME_METERED, REGIME_SUBSCRIPTION, STALE_READING_SECONDS,
+    assess_window, pressure_driver, recommend, round_to, BudgetThresholds, DriverReason, Pressure,
+    WindowAssessment, WindowStatus, REGIME_METERED, REGIME_SUBSCRIPTION,
 };
 use crate::source::{
-    BudgetDataSource, ModelRate, RefreshScope, SessionResolution, SourceError, UsageCell,
-    UsageGrouping, UsageQuery,
+    BudgetDataSource, ModelRate, RefreshScope, ReportReader, SessionResolution, SourceError,
+    UsageCell, UsageGrouping, UsageQuery,
 };
 
 pub const TOOL_BUDGET_STATUS: &str = "budget_status";
@@ -31,7 +35,16 @@ const ALIAS_FAMILIES: [&str; 4] = ["haiku", "sonnet", "opus", "fable"];
 
 const DEFAULT_SUMMARY_DAYS: i64 = 7;
 const MAX_SUMMARY_DAYS: i64 = 366;
+const MAX_PERIOD_HOURS: i64 = MAX_SUMMARY_DAYS * 24;
+
+/// How far back a window's history is read for its burn rate: longer
+/// than the longest window, so the value in force when the lookback
+/// began is in it.
+const HISTORY_LOOKBACK_DAYS: i64 = 8;
 const DEFAULT_SUMMARY_LIMIT: i64 = 10;
+/// How many of a session's further project directories a session row
+/// names before it counts the rest.
+const MAX_OTHER_PROJECTS: usize = 3;
 const MAX_SUMMARY_LIMIT: i64 = 50;
 
 /// Days of usage the rate comparison takes its token mix from.
@@ -70,11 +83,13 @@ pub fn tool_definitions() -> Vec<Value> {
         "type": "string",
         "description": "This Claude Code session's id. The tokenscale hook prints it into context at session start. Omit to let the server infer the session from the project directory, which can pick the wrong one when several sessions share a directory."
     });
+    let hours = json!({ "type": "integer", "minimum": 1, "maximum": MAX_PERIOD_HOURS, "description": "How many hours back from now. Give at most one of days, hours, since." });
+    let since = json!({ "type": "string", "description": "Start of the period as an RFC 3339 timestamp, e.g. 2026-12-07T09:00:00Z. Give at most one of days, hours, since." });
     vec![
         json!({
             "name": TOOL_BUDGET_STATUS,
             "title": "Subscription budget status",
-            "description": "Current subscription utilization: the five-hour and seven-day windows with percent used, time to reset, burn rate, projected percent at reset, and a pressure level with advice on subagent model and effort. Call before starting heavy work (large refactors, many subagents, long research) and when deciding which model a subagent should use. Percentages are account-wide and come from Claude Code's own status line data.",
+            "description": "Current subscription utilization. Every limit Claude Code reports: the five-hour and seven-day windows and any per-model weekly limit, each with percent used, time to reset, when the figure was last known current, burn rate, the projection at reset on both the recent-burn and window-average basis, and the burn rate that would keep it under the critical threshold. Names the limit that binds and returns one pressure level (none, watch, high, critical) with advice on subagent model and effort, plus the operator's policy. A window with no usable reading is still listed, with a status and the reason. Call before starting heavy work (large refactors, many subagents, long research) and when deciding which model a subagent should use. Percentages only, account-wide.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "session_id": session_id },
@@ -85,10 +100,10 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": TOOL_SESSION_COST,
             "title": "Cost of this session",
-            "description": "What one session has cost so far at API list price: total, by model, the share spent by subagents, and any metered fast-mode share. Use to see what the main model is costing and whether subagent spend dominates.",
+            "description": "What one session has cost at API list price: total, by model, the share spent by subagents, and any metered fast-mode share. With hours or since, only that recent period. Also the size of the session's context at its latest main-thread request, the number of requests in the period, and the mean and latest cost per request, which prices one more turn of a loop or one more review. Cost follows context size times number of requests far more than output volume.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "session_id": session_id },
+                "properties": { "session_id": session_id, "hours": hours, "since": since },
                 "additionalProperties": false
             },
             "annotations": read_only
@@ -96,12 +111,14 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": TOOL_USAGE_SUMMARY,
             "title": "Usage over a period",
-            "description": "List-price cost and tokens over the last N days, grouped by model or by project. Use to compare what models or projects have been costing.",
+            "description": "List-price cost and tokens over a recent period, grouped by model, by project, or by session. group_by=session with hours answers which sessions drove the last few hours of burn: each row carries the session id, its project directory, its models, and its share of the period's cost. Several sessions can share one project directory, so project grouping cannot answer that.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "days": { "type": "integer", "minimum": 1, "maximum": MAX_SUMMARY_DAYS, "description": "How many days back from now. Default 7." },
-                    "group_by": { "type": "string", "enum": ["model", "project"], "description": "Default model." },
+                    "days": { "type": "integer", "minimum": 1, "maximum": MAX_SUMMARY_DAYS, "description": "How many days back from now. Default 7 when hours and since are absent." },
+                    "hours": hours,
+                    "since": since,
+                    "group_by": { "type": "string", "enum": ["model", "project", "session"], "description": "Default model." },
                     "project": { "type": "string", "description": "Only this project (its working directory path, as shown by group_by=project)." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": MAX_SUMMARY_LIMIT, "description": "Rows to return before the rest are rolled into one. Default 10." }
                 },
@@ -112,11 +129,11 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": TOOL_MODEL_RATES,
             "title": "Model prices and relative cost",
-            "description": "Current list prices for the model aliases (haiku, sonnet, opus, fable) and how many times more each costs than the cheapest, at this account's recent token mix. Use when choosing a subagent model.",
+            "description": "Current list prices for the model aliases (haiku, sonnet, opus, fable) and how many times more each costs than the cheapest, at this account's recent token mix. The four aliases are always returned. Use when choosing a subagent model.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "models": { "type": "array", "items": { "type": "string" }, "description": "Extra model ids to include beside the aliases." }
+                    "models": { "type": "array", "items": { "type": "string" }, "description": "Full model ids to include beside the aliases, e.g. claude-opus-4-1. The aliases need not be listed." }
                 },
                 "additionalProperties": false
             },
@@ -180,6 +197,97 @@ fn optional_integer(
             ))),
         },
     }
+}
+
+/// The period a tool was asked about.
+struct Period {
+    from: DateTime<Utc>,
+    hours: f64,
+    /// `days`, when the period was given in days.
+    days: Option<i64>,
+    label: Value,
+}
+
+/// Read `days`, `hours`, or `since`. At most one may be given; with
+/// none, `default_days` applies, or there is no period.
+#[allow(clippy::cast_precision_loss)]
+fn period_argument(
+    arguments: &Map<String, Value>,
+    now: DateTime<Utc>,
+    default_days: Option<i64>,
+) -> Result<Option<Period>, ToolError> {
+    let days = optional_integer(arguments, "days", 1, MAX_SUMMARY_DAYS)?;
+    let hours = optional_integer(arguments, "hours", 1, MAX_PERIOD_HOURS)?;
+    let since = optional_string(arguments, "since")?;
+    let given = usize::from(days.is_some()) + usize::from(hours.is_some()) + usize::from(since.is_some());
+    if given > 1 {
+        return Err(ToolError::InvalidArgument(
+            "Give at most one of days, hours, since.".to_owned(),
+        ));
+    }
+    if let Some(since) = since {
+        let from = DateTime::parse_from_rfc3339(&since)
+            .map_err(|_| {
+                ToolError::InvalidArgument(format!(
+                    "since must be an RFC 3339 timestamp such as 2026-12-07T09:00:00Z, not {since:?}"
+                ))
+            })?
+            .with_timezone(&Utc);
+        if from >= now {
+            return Err(ToolError::InvalidArgument("since must be in the past".to_owned()));
+        }
+        if now - from > Duration::hours(MAX_PERIOD_HOURS) {
+            return Err(ToolError::InvalidArgument(format!(
+                "since must be within the last {MAX_SUMMARY_DAYS} days"
+            )));
+        }
+        let hours = (now - from).num_seconds() as f64 / 3600.0;
+        return Ok(Some(Period {
+            from,
+            hours,
+            days: None,
+            label: json!({ "since": from, "hours": round_to(hours, 2), "from": from, "to": now }),
+        }));
+    }
+    if let Some(hours) = hours {
+        let from = now - Duration::hours(hours);
+        return Ok(Some(Period {
+            from,
+            hours: hours as f64,
+            days: None,
+            label: json!({ "hours": hours, "from": from, "to": now }),
+        }));
+    }
+    Ok(days.or(default_days).map(|days| {
+        let from = now - Duration::days(days);
+        Period {
+            from,
+            hours: (days * 24) as f64,
+            days: Some(days),
+            label: json!({ "days": days, "from": from, "to": now }),
+        }
+    }))
+}
+
+/// Split cells into billable usage and Claude Code's local placeholder
+/// entries (model `<synthetic>` and the like), which made no request,
+/// carry no tokens, and are not a pricing gap. Returns the billable
+/// cells and how many placeholder entries were set aside.
+fn billable_only(cells: Vec<UsageCell>) -> (Vec<UsageCell>, u64) {
+    let (local, billable): (Vec<UsageCell>, Vec<UsageCell>) = cells
+        .into_iter()
+        .partition(|cell| cell.model.starts_with('<'));
+    let set_aside = local.iter().map(|cell| cell.events).sum();
+    (billable, set_aside)
+}
+
+fn non_billable_note(set_aside: u64) -> Option<String> {
+    (set_aside > 0).then(|| {
+        format!(
+            "Left out of the counts: {set_aside} local entr{} Claude Code wrote with a placeholder model (\"<synthetic>\"), which made no request and cost nothing.",
+            if set_aside == 1 { "y" } else { "ies" }
+        )
+    })
 }
 
 struct ResolvedSession {
@@ -363,6 +471,136 @@ fn push_note(notes: &mut Vec<String>, note: Option<String>) {
 // budget_status
 // ---------------------------------------------------------------------
 
+fn window_label(window: &str, scope: Option<&str>) -> String {
+    let name = match window {
+        WINDOW_FIVE_HOUR => "five-hour",
+        WINDOW_SEVEN_DAY | tokenscale_core::rate_limit::WINDOW_SEVEN_DAY_MODEL => "seven-day",
+        other => other,
+    };
+    match scope {
+        Some(scope) => format!("{name} limit for {scope}"),
+        None => format!("{name} limit"),
+    }
+}
+
+/// Whether the newest good usage report replaces `reading`: the report
+/// is newer than the reading and does not list its window. Claude Code
+/// drops a limit from the report when it no longer applies, and an older
+/// reading must not stand in for it.
+fn superseded_by_report(reading: &RateLimitReading, reader: Option<&ReportReader>) -> bool {
+    let Some(read_at) = reader.and_then(|reader| reader.last_success_at) else {
+        return false;
+    };
+    if !tokenscale_core::rate_limit::usage_report_covers(&reading.limit_window) {
+        return false;
+    }
+    let older = reading.fresh_at.is_none_or(|fresh_at| fresh_at < read_at);
+    let listed = reader.is_some_and(|reader| {
+        reader
+            .windows_listed
+            .iter()
+            .any(|(window, scope)| *window == reading.limit_window && *scope == reading.scope)
+    });
+    older && !listed
+}
+
+/// An entry for a window nothing usable is known about, so that it is
+/// never simply missing from the answer.
+fn absent_window(
+    window: &str,
+    reader: Option<&ReportReader>,
+    any_reading: bool,
+) -> Value {
+    let (status, reason) = match reader.and_then(|reader| reader.last_success_at) {
+        Some(read_at) => (
+            WindowStatus::NotReported,
+            format!(
+                "Claude Code's usage report, read at {}, lists no {}. Either none applies to this account at present or the report leaves it out; the two cannot be told apart from the report.",
+                read_at.format("%Y-%m-%dT%H:%MZ"),
+                window_label(window, None)
+            ),
+        ),
+        None if any_reading => (
+            WindowStatus::NotReported,
+            format!(
+                "No session's status line currently reports a {}. Claude Code drops a window from the status line once its reset time passes and reports it again after the session's next response.",
+                window_label(window, None)
+            ),
+        ),
+        None => (
+            WindowStatus::NoReading,
+            "No utilization source has supplied a reading yet.".to_owned(),
+        ),
+    };
+    json!({ "window": window, "status": status, "status_reason": reason })
+}
+
+/// The state of the usage report reader as the answer shows it, and the
+/// notes it calls for.
+fn reader_section(reader: &ReportReader, notes: &mut Vec<String>) -> Value {
+    let status = if reader.suspended {
+        "suspended"
+    } else if !reader.enabled {
+        "off"
+    } else if reader.failed {
+        "failed"
+    } else if reader.last_success_at.is_some() {
+        "ok"
+    } else {
+        "not_run_yet"
+    };
+    let mut section = json!({ "status": status });
+    if let Some(at) = reader.last_success_at {
+        section["last_read_at"] = json!(at);
+    }
+    if let Some(at) = reader.last_attempt_at {
+        section["last_attempt_at"] = json!(at);
+    }
+    if let Some(reason) = &reader.reason {
+        section["reason"] = json!(reason);
+    }
+    if let Some(version) = &reader.cc_version {
+        section["claude_code_version"] = json!(version);
+    }
+    if !reader.rows_skipped.is_empty() {
+        section["rows_not_understood"] = json!(reader.rows_skipped);
+    }
+
+    let last_good = reader.last_success_at.map_or_else(
+        || "there is no earlier good read".to_owned(),
+        |at| format!("figures from the usage report are from the last good read at {}", at.format("%Y-%m-%dT%H:%MZ")),
+    );
+    match status {
+        "failed" => notes.push(format!(
+            "The last read of Claude Code's usage report failed ({}); {last_good}.",
+            reader.reason.as_deref().unwrap_or("no reason recorded")
+        )),
+        "suspended" => notes.push(format!(
+            "The usage report reader has stopped itself: {} Until it is run again, {last_good}.",
+            reader.reason.as_deref().unwrap_or("a read used tokens.")
+        )),
+        "off" => notes.push(
+            "Only the windows listed are visible to tokenscale. Claude Code's status line does not report per-model weekly limits or extra usage, and does not run in the VS Code extension; do not assume the figures here are the only caps. Reading Claude Code's usage report covers both: set [collector] enabled = true in the tokenscale config."
+                .to_owned(),
+        ),
+        _ => {
+            if !reader.rows_skipped.is_empty() {
+                notes.push(format!(
+                    "{} row(s) of the usage report were not understood and are left out; the report format may have changed.",
+                    reader.rows_skipped.len()
+                ));
+            }
+            if status == "ok" {
+                if let Some(reason) = &reader.reason {
+                    notes.push(format!("Usage report reader: {reason}."));
+                }
+            }
+        }
+    }
+    section
+}
+
+#[allow(clippy::too_many_lines)] // One response, assembled top to bottom.
 async fn budget_status<S: BudgetDataSource>(
     source: &S,
     context: &ToolContext,
@@ -370,15 +608,30 @@ async fn budget_status<S: BudgetDataSource>(
 ) -> Result<Value, ToolError> {
     let resolved = resolve_session(source, context, arguments).await?;
     let freshness = source.refresh(RefreshScope::Windows).await;
-    let readings = source.latest_windows().await?;
+    let reader = source.report_reader();
+    let all_readings = source.latest_windows().await?;
+    let any_reading = !all_readings.is_empty();
+    let readings: Vec<RateLimitReading> = all_readings
+        .into_iter()
+        .filter(|reading| !superseded_by_report(reading, reader.as_ref()))
+        .collect();
     let mut notes = Vec::new();
     push_note(&mut notes, freshness.note.clone());
 
     let mut assessments: Vec<WindowAssessment> = Vec::with_capacity(readings.len());
     for reading in &readings {
-        let history = source
-            .window_history(&reading.limit_window, reading.observed_at - Duration::hours(24))
-            .await?;
+        let history = match reading.fresh_at {
+            Some(fresh_at) => {
+                source
+                    .window_history(
+                        &reading.limit_window,
+                        reading.scope.as_deref(),
+                        fresh_at - Duration::days(HISTORY_LOOKBACK_DAYS),
+                    )
+                    .await?
+            }
+            None => Vec::new(),
+        };
         assessments.push(assess_window(reading, &history, context.now, &context.thresholds));
     }
 
@@ -390,45 +643,91 @@ async fn budget_status<S: BudgetDataSource>(
     } else {
         REGIME_METERED
     };
-    let pressure = overall_pressure(&assessments);
-    let newest_age_seconds = readings
-        .iter()
-        .map(|reading| (context.now - reading.observed_at).num_seconds())
-        .min();
-    let readings_stale = newest_age_seconds.is_none_or(|age| age > STALE_READING_SECONDS);
+    let driver = pressure_driver(&assessments);
+    let pressure = driver.map_or(Pressure::None, |(index, _)| assessments[index].pressure);
+    // The answer is stale unless the window it rests on is known current.
+    let driver_is_current =
+        driver.is_some_and(|(index, _)| assessments[index].status == WindowStatus::Ok);
 
     let mut response = envelope(
-        readings
+        assessments
             .iter()
-            .map(|reading| reading.observed_at)
+            .filter_map(|assessment| assessment.current_as_of)
             .max()
             .unwrap_or(freshness.as_of),
-        freshness.stale || readings_stale,
+        freshness.stale || !driver_is_current,
     );
     response.insert("regime".to_owned(), json!(regime));
     response.insert("pressure".to_owned(), json!(pressure));
-    response.insert("windows".to_owned(), json!(assessments));
+    if let Some((index, reason)) = driver {
+        let assessment = &assessments[index];
+        let mut section = json!({
+            "window": assessment.window,
+            "reason": reason,
+            "used_pct": assessment.used_pct,
+            "status": assessment.status,
+        });
+        if let Some(scope) = &assessment.scope {
+            section["scope"] = json!(scope);
+        }
+        if let Some(basis) = assessment.pressure_basis {
+            section["pressure_basis"] = json!(basis);
+        }
+        response.insert("pressure_driver".to_owned(), section);
+    }
+
+    // Every window, including the ones nothing is known about. A
+    // gateway spend limit stands in place of the subscription windows,
+    // so their absence there is not worth an entry.
+    let mut windows: Vec<Value> = assessments.iter().map(|assessment| json!(assessment)).collect();
+    if regime == REGIME_SUBSCRIPTION {
+        for window in [WINDOW_FIVE_HOUR, WINDOW_SEVEN_DAY] {
+            let present = assessments
+                .iter()
+                .any(|assessment| assessment.window == window && assessment.scope.is_none());
+            if !present {
+                windows.push(absent_window(window, reader.as_ref(), any_reading));
+            }
+        }
+    }
+    response.insert("windows".to_owned(), json!(windows));
 
     if assessments.is_empty() {
         notes.push(
-            "No utilization readings yet. They come from the Claude Code status line: set \"statusLine\": {\"type\": \"command\", \"command\": \"tokenscale statusline\"} in ~/.claude/settings.json. Claude Code reports utilization for subscription plans only, after a session's first response."
+            "No utilization readings yet. Two sources exist. The status line: set \"statusLine\": {\"type\": \"command\", \"command\": \"tokenscale statusline\"} in ~/.claude/settings.json; it reports in terminal sessions, for subscription plans, after a session's first response. Claude Code's usage report, which also covers the VS Code extension: set [collector] enabled = true in the tokenscale config."
                 .to_owned(),
         );
-    } else if readings_stale {
-        notes.push(
-            "The newest reading is more than 15 minutes old. Utilization is account-wide, so usage elsewhere since then is not reflected."
-                .to_owned(),
-        );
+    } else if let Some((index, _)) = driver.filter(|_| !driver_is_current) {
+        notes.push(format!(
+            "The {} is the figure this answer rests on and it is not known to be current: {}",
+            window_label(&assessments[index].window, assessments[index].scope.as_deref()),
+            assessments[index]
+                .status_reason
+                .as_deref()
+                .unwrap_or("its age is unknown.")
+        ));
     }
-    if assessments.iter().any(|assessment| assessment.reset_since_observation) {
+
+    if let Some(reader) = &reader {
+        response.insert("usage_report".to_owned(), reader_section(reader, &mut notes));
+        if let Some(enabled) = reader.extra_usage_enabled {
+            response.insert("extra_usage".to_owned(), json!({ "enabled": enabled }));
+            if enabled {
+                notes.push(
+                    "Extra usage is switched on for this account, so work that runs past a limit may be billed as metered spend instead of stopping. Whether to let it is the operator's decision."
+                        .to_owned(),
+                );
+            }
+        }
+    } else {
         notes.push(
-            "A window has reset since it was last observed; its used_pct describes the previous window."
+            "Only the windows listed are visible to this source; do not assume they are the only caps on the account."
                 .to_owned(),
         );
     }
 
     let recommendation = recommend(pressure, regime);
-    let advice = match (&recommendation, pressure) {
+    let mut advice = match (&recommendation, pressure) {
         (None, _) => "Within budget. No change needed.".to_owned(),
         (Some(recommendation), Pressure::High | Pressure::Critical)
             if regime == REGIME_SUBSCRIPTION =>
@@ -440,6 +739,18 @@ async fn budget_status<S: BudgetDataSource>(
         }
         (Some(recommendation), _) => recommendation.rationale.to_owned(),
     };
+    if let Some((index, reason)) = driver {
+        let assessment = &assessments[index];
+        if let Some(scope) = &assessment.scope {
+            let _ = write!(
+                advice,
+                " The limit that {} is the {} at {:.0}%. By Claude Code's label it counts {scope} usage only, so work routed to other models should not draw on it.",
+                if reason == DriverReason::MarkedActive { "binds" } else { "is most pressed" },
+                window_label(&assessment.window, Some(scope)),
+                assessment.used_pct
+            );
+        }
+    }
     response.insert("advice".to_owned(), json!(advice));
     if let Some(recommendation) = recommendation {
         response.insert("recommendation".to_owned(), json!(recommendation));
@@ -457,7 +768,7 @@ async fn budget_status<S: BudgetDataSource>(
     }
 
     notes.push(
-        "Percentages only: a cost-denominated projection needs calibration data that is still being collected."
+        "Percentages only. What one percent of a window costs at list price is not known yet: it needs about three weeks of readings of known age beside the ingested usage, and readings of known age begin with tokenscale 0.1.30. Do not convert a percentage to dollars."
             .to_owned(),
     );
     response.insert("notes".to_owned(), json!(notes));
@@ -468,11 +779,13 @@ async fn budget_status<S: BudgetDataSource>(
 // session_cost
 // ---------------------------------------------------------------------
 
+#[allow(clippy::too_many_lines)] // One response, assembled top to bottom.
 async fn session_cost<S: BudgetDataSource>(
     source: &S,
     context: &ToolContext,
     arguments: &Map<String, Value>,
 ) -> Result<Value, ToolError> {
+    let period = period_argument(arguments, context.now, None)?;
     let Some(resolved) = resolve_session(source, context, arguments).await? else {
         return Err(ToolError::InvalidArgument(
             "No session_id was given and no recent session could be inferred for this project directory. Pass session_id; the tokenscale hook prints it into context at session start."
@@ -484,17 +797,25 @@ async fn session_cost<S: BudgetDataSource>(
         .usage(
             &UsageQuery {
                 session_id: Some(resolved.session_id.clone()),
+                from: period.as_ref().map(|period| period.from),
                 ..UsageQuery::default()
             },
             UsageGrouping::None,
         )
         .await?;
+    let (cells, set_aside) = billable_only(cells);
     let totals = total_of(&cells);
     let mut notes = Vec::new();
     push_note(&mut notes, freshness.note.clone());
 
     let mut response = envelope(freshness.as_of, freshness.stale);
     response.insert("session".to_owned(), session_identity(&resolved));
+    response.insert(
+        "period".to_owned(),
+        period
+            .as_ref()
+            .map_or_else(|| json!("whole session"), |period| period.label.clone()),
+    );
     response.insert("list_cost_usd".to_owned(), json!(usd(totals.cost_usd)));
     response.insert("events".to_owned(), json!(totals.events));
     response.insert(
@@ -531,18 +852,57 @@ async fn session_cost<S: BudgetDataSource>(
     response.insert("subagent_share".to_owned(), subagent);
     response.insert("metered_fast_share".to_owned(), fast);
 
+    // One request is one model response. That is the unit a looping
+    // session or a gate repeats, so its price is the price of one more
+    // tick or one more review.
+    let main_thread = total_of(cells.iter().filter(|cell| !cell.is_sidechain));
+    #[allow(clippy::cast_precision_loss)]
+    let mean = |totals: &Totals| {
+        (totals.events > 0).then(|| usd(totals.cost_usd / totals.events as f64))
+    };
+    response.insert(
+        "requests".to_owned(),
+        json!({
+            "count": totals.events,
+            "main_thread": main_thread.events,
+            "subagent": totals.events - main_thread.events,
+            "mean_cost_usd": mean(&totals),
+            "main_thread_mean_cost_usd": mean(&main_thread),
+        }),
+    );
+    if let Some(latest) = source.latest_request(&resolved.session_id).await? {
+        let mut section = json!(latest);
+        section["cost_usd"] = json!(usd(latest.cost_usd));
+        if !latest.is_priced {
+            section["cost_usd"] = Value::Null;
+        }
+        response.insert("latest_main_thread_request".to_owned(), section);
+        response.insert("context_tokens".to_owned(), json!(latest.context_tokens));
+        notes.push(
+            "context_tokens is what the latest main-thread request sent (input, cache reads and cache writes). The next request costs about the same again, so cost per request follows context size."
+                .to_owned(),
+        );
+    }
+
     if let Some(report) = source.session_report(&resolved.session_id).await? {
         response.insert("claude_code_report".to_owned(), json!(report));
     }
 
     if totals.events == 0 {
-        notes.push(
+        notes.push(if period.is_some() {
+            "No events are ingested for this session in the period.".to_owned()
+        } else {
             "No events are ingested for this session yet. A brand-new session appears after its first response is written to the transcript and the next scan runs."
-                .to_owned(),
-        );
+                .to_owned()
+        });
     }
     push_note(&mut notes, unpriced_note(&totals));
+    push_note(&mut notes, non_billable_note(set_aside));
     push_note(&mut notes, captures_note(&totals));
+    notes.push(
+        "A request is one model response; a user prompt usually takes several. Prompts themselves are not ingested, so cost per prompt is not available."
+            .to_owned(),
+    );
     notes.push(
         "list_cost_usd is API list price, the unit for comparing models and sessions; a subscription is not billed per token."
             .to_owned(),
@@ -555,83 +915,167 @@ async fn session_cost<S: BudgetDataSource>(
 // usage_summary
 // ---------------------------------------------------------------------
 
+/// What a group of cells adds up to, beyond its totals.
+#[derive(Default)]
+struct Group {
+    totals: Totals,
+    subagent_cost_usd: f64,
+    cost_by_model: BTreeMap<String, f64>,
+    first_event_at: Option<DateTime<Utc>>,
+    last_event_at: Option<DateTime<Utc>>,
+}
+
+impl Group {
+    fn add(&mut self, cell: &UsageCell) {
+        self.totals.add(cell);
+        if cell.is_sidechain {
+            self.subagent_cost_usd += cell.cost_usd;
+        }
+        *self.cost_by_model.entry(cell.model.clone()).or_default() += cell.cost_usd;
+        self.first_event_at = [self.first_event_at, cell.first_event_at].into_iter().flatten().min();
+        self.last_event_at = [self.last_event_at, cell.last_event_at].into_iter().flatten().max();
+    }
+
+    /// Models by cost, dearest first.
+    fn models(&self) -> Vec<&str> {
+        let mut models: Vec<(&str, f64)> = self
+            .cost_by_model
+            .iter()
+            .map(|(model, cost)| (model.as_str(), *cost))
+            .collect();
+        models.sort_by(|left, right| right.1.total_cmp(&left.1).then(left.0.cmp(right.0)));
+        models.into_iter().map(|(model, _)| model).collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SummaryGrouping {
+    Model,
+    Project,
+    Session,
+}
+
 #[allow(clippy::too_many_lines)] // One response, assembled top to bottom.
 async fn usage_summary<S: BudgetDataSource>(
     source: &S,
     context: &ToolContext,
     arguments: &Map<String, Value>,
 ) -> Result<Value, ToolError> {
-    let days = optional_integer(arguments, "days", 1, MAX_SUMMARY_DAYS)?
-        .unwrap_or(DEFAULT_SUMMARY_DAYS);
+    let Some(period) = period_argument(arguments, context.now, Some(DEFAULT_SUMMARY_DAYS))? else {
+        unreachable!("a default period was supplied");
+    };
     let limit = optional_integer(arguments, "limit", 1, MAX_SUMMARY_LIMIT)?
         .unwrap_or(DEFAULT_SUMMARY_LIMIT);
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-    let by_project = match optional_string(arguments, "group_by")?.as_deref() {
-        None | Some("model") => false,
-        Some("project") => true,
+    let grouping = match optional_string(arguments, "group_by")?.as_deref() {
+        None | Some("model") => SummaryGrouping::Model,
+        Some("project") => SummaryGrouping::Project,
+        Some("session") => SummaryGrouping::Session,
         Some(other) => {
             return Err(ToolError::InvalidArgument(format!(
-                "group_by must be \"model\" or \"project\", not {other:?}"
+                "group_by must be \"model\", \"project\", or \"session\", not {other:?}"
             )))
         }
     };
     let project = optional_string(arguments, "project")?;
 
     let freshness = source.refresh(RefreshScope::Usage).await;
-    let from = context.now - Duration::days(days);
+    let query = UsageQuery {
+        from: Some(period.from),
+        project_id: project.clone(),
+        ..UsageQuery::default()
+    };
     let cells = source
         .usage(
-            &UsageQuery {
-                from: Some(from),
-                project_id: project.clone(),
-                ..UsageQuery::default()
-            },
-            if by_project {
-                UsageGrouping::Project
-            } else {
-                UsageGrouping::None
+            &query,
+            match grouping {
+                SummaryGrouping::Model => UsageGrouping::None,
+                SummaryGrouping::Project => UsageGrouping::Project,
+                SummaryGrouping::Session => UsageGrouping::Session,
             },
         )
         .await?;
+    let (cells, set_aside) = billable_only(cells);
     let totals = total_of(&cells);
 
-    let mut groups: BTreeMap<String, Totals> = BTreeMap::new();
+    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for cell in &cells {
-        let key = if by_project {
-            cell.group_key.clone().unwrap_or_else(|| "(no project)".to_owned())
-        } else {
-            cell.model.clone()
+        let key = match grouping {
+            SummaryGrouping::Model => cell.model.clone(),
+            SummaryGrouping::Project => {
+                cell.group_key.clone().unwrap_or_else(|| "(no project)".to_owned())
+            }
+            SummaryGrouping::Session => {
+                cell.group_key.clone().unwrap_or_else(|| "(no session)".to_owned())
+            }
         };
         groups.entry(key).or_default().add(cell);
     }
-    let mut ranked: Vec<(String, Totals)> = groups.into_iter().collect();
+    let mut ranked: Vec<(String, Group)> = groups.into_iter().collect();
     ranked.sort_by(|left, right| {
         right
             .1
+            .totals
             .cost_usd
-            .total_cmp(&left.1.cost_usd)
+            .total_cmp(&left.1.totals.cost_usd)
             .then_with(|| left.0.cmp(&right.0))
     });
 
-    let key_name = if by_project { "project" } else { "model" };
+    // Which project directories each session worked in, most events
+    // first. Only asked for when sessions are the rows.
+    let mut projects_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if grouping == SummaryGrouping::Session {
+        for row in source.session_projects(&query).await? {
+            if let Some(project_id) = row.project_id {
+                projects_of.entry(row.session_id).or_default().push(project_id);
+            }
+        }
+    }
+
+    let key_name = match grouping {
+        SummaryGrouping::Model => "model",
+        SummaryGrouping::Project => "project",
+        SummaryGrouping::Session => "session_id",
+    };
     let mut rows: Vec<Value> = Vec::new();
     let mut rest = Totals::default();
     let mut rest_count = 0usize;
-    for (index, (key, group_totals)) in ranked.iter().enumerate() {
-        if index < limit {
-            let mut row = group_totals.to_json();
-            row[key_name] = json!(key);
-            row["cost_pct"] = json!(percent(group_totals.cost_usd, totals.cost_usd));
-            if !by_project {
+    for (index, (key, group)) in ranked.iter().enumerate() {
+        if index >= limit {
+            rest.merge(&group.totals);
+            rest_count += 1;
+            continue;
+        }
+        let mut row = group.totals.to_json();
+        row[key_name] = json!(key);
+        row["cost_pct"] = json!(percent(group.totals.cost_usd, totals.cost_usd));
+        match grouping {
+            SummaryGrouping::Model => {
                 if let Some(tier) = source.tier_of(key) {
                     row["steward_tier"] = json!(tier);
                 }
             }
-            rows.push(row);
-        } else {
-            rest.merge(group_totals);
-            rest_count += 1;
+            SummaryGrouping::Project => {}
+            SummaryGrouping::Session => {
+                let projects = projects_of.get(key).map(Vec::as_slice).unwrap_or_default();
+                row["project"] = json!(projects.first());
+                // A coordinating session can touch a dozen directories;
+                // name the next few and count the rest.
+                if let Some(others) = projects.get(1..).filter(|others| !others.is_empty()) {
+                    let shown = others.len().min(MAX_OTHER_PROJECTS);
+                    row["other_projects"] = json!(&others[..shown]);
+                    if others.len() > shown {
+                        row["other_projects_more"] = json!(others.len() - shown);
+                    }
+                }
+                row["models"] = json!(group.models());
+                row["subagent_cost_pct"] =
+                    json!(percent(group.subagent_cost_usd, group.totals.cost_usd));
+                row["first_event_at"] = json!(group.first_event_at);
+                row["last_event_at"] = json!(group.last_event_at);
+            }
         }
+        rows.push(row);
     }
     if rest_count > 0 {
         let mut row = rest.to_json();
@@ -643,23 +1087,36 @@ async fn usage_summary<S: BudgetDataSource>(
     let mut notes = Vec::new();
     push_note(&mut notes, freshness.note.clone());
     push_note(&mut notes, unpriced_note(&totals));
+    push_note(&mut notes, non_billable_note(set_aside));
     push_note(&mut notes, captures_note(&totals));
 
     let mut response = envelope(freshness.as_of, freshness.stale);
-    response.insert(
-        "period".to_owned(),
-        json!({ "days": days, "from": from, "to": context.now }),
-    );
+    response.insert("period".to_owned(), period.label.clone());
     if let Some(project) = project {
         response.insert("project".to_owned(), json!(project));
     }
-    response.insert("group_by".to_owned(), json!(key_name));
+    response.insert(
+        "group_by".to_owned(),
+        json!(match grouping {
+            SummaryGrouping::Model => "model",
+            SummaryGrouping::Project => "project",
+            SummaryGrouping::Session => "session",
+        }),
+    );
     response.insert("total".to_owned(), totals.to_json());
     #[allow(clippy::cast_precision_loss)]
-    response.insert(
-        "average_cost_usd_per_day".to_owned(),
-        json!(usd(totals.cost_usd / days as f64)),
-    );
+    if let Some(days) = period.days {
+        response.insert(
+            "average_cost_usd_per_day".to_owned(),
+            json!(usd(totals.cost_usd / days as f64)),
+        );
+    }
+    if period.hours > 0.0 {
+        response.insert(
+            "average_cost_usd_per_hour".to_owned(),
+            json!(usd(totals.cost_usd / period.hours)),
+        );
+    }
     response.insert("rows".to_owned(), json!(rows));
     let (subagent, fast) = shares(&cells, &totals);
     response.insert("subagent_share".to_owned(), subagent);
@@ -760,6 +1217,7 @@ async fn model_rates<S: BudgetDataSource>(
             UsageGrouping::None,
         )
         .await?;
+    let (recent, _) = billable_only(recent);
     let mix = TokenMix::from_cells(&recent);
 
     let aliases: Vec<(&str, &ModelRate)> = ALIAS_FAMILIES
@@ -813,6 +1271,10 @@ async fn model_rates<S: BudgetDataSource>(
     push_note(&mut notes, freshness.note.clone());
     let mut other_rows = Vec::new();
     for model in &extra_models {
+        // An alias named here is already in the alias rows above.
+        if ALIAS_FAMILIES.contains(&model.to_lowercase().as_str()) {
+            continue;
+        }
         match card.rates.iter().find(|rate| &rate.model == model) {
             Some(rate) => other_rows.push(describe(rate)),
             None => notes.push(format!("No price row for {model:?}.")),
@@ -868,7 +1330,8 @@ pub(crate) mod test_support {
     use super::*;
     use crate::budget::WindowPoint;
     use crate::source::{
-        Freshness, InferredSession, RateCard, SessionReport, SourceResult,
+        Freshness, InferredSession, LatestRequest, RateCard, ReportReader, SessionProject,
+        SessionReport, SourceResult,
     };
 
     #[derive(Default)]
@@ -881,6 +1344,14 @@ pub(crate) mod test_support {
         pub rates: Vec<ModelRate>,
         pub stale_note: Option<String>,
         pub now: Option<DateTime<Utc>>,
+        pub reader: Option<ReportReader>,
+        pub projects: Vec<SessionProject>,
+        pub latest: Option<LatestRequest>,
+    }
+
+    /// History key: the window name, with `:scope` when scoped.
+    pub fn history_key(window: &str, scope: Option<&str>) -> String {
+        scope.map_or_else(|| window.to_owned(), |scope| format!("{window}:{scope}"))
     }
 
     impl BudgetDataSource for FakeSource {
@@ -899,20 +1370,34 @@ pub(crate) mod test_support {
         async fn window_history(
             &self,
             window: &str,
+            scope: Option<&str>,
             since: DateTime<Utc>,
         ) -> SourceResult<Vec<WindowPoint>> {
+            let key = history_key(window, scope);
             Ok(self
                 .history
                 .iter()
-                .filter(|(name, point)| name == window && point.observed_at >= since)
+                .filter(|(name, point)| *name == key && point.observed_at >= since)
                 .map(|(_, point)| point.clone())
                 .collect())
+        }
+
+        fn report_reader(&self) -> Option<ReportReader> {
+            self.reader.clone()
+        }
+
+        async fn session_projects(&self, _query: &UsageQuery) -> SourceResult<Vec<SessionProject>> {
+            Ok(self.projects.clone())
+        }
+
+        async fn latest_request(&self, _session_id: &str) -> SourceResult<Option<LatestRequest>> {
+            Ok(self.latest.clone())
         }
 
         async fn usage(
             &self,
             query: &UsageQuery,
-            _grouping: UsageGrouping,
+            grouping: UsageGrouping,
         ) -> SourceResult<Vec<UsageCell>> {
             Ok(self
                 .cells
@@ -923,7 +1408,15 @@ pub(crate) mod test_support {
                 .filter(|(_, cell)| {
                     query.project_id.is_none() || query.project_id == cell.group_key
                 })
-                .map(|(_, cell)| cell.clone())
+                .map(|(session, cell)| {
+                    let mut cell = cell.clone();
+                    // The fixture keeps the project in `group_key`; a
+                    // session grouping keys on the session instead.
+                    if grouping == UsageGrouping::Session {
+                        cell.group_key.clone_from(session);
+                    }
+                    cell
+                })
                 .collect())
         }
 
@@ -962,6 +1455,7 @@ pub(crate) mod test_support {
             cache_write_1h_tokens: 7_000,
             cost_usd: cost,
             events_missing_pricing: 0,
+            events_non_billable: 0,
             events_missing_captures: 0,
             first_event_at: None,
             last_event_at: None,
@@ -985,7 +1479,9 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
-    use tokenscale_core::rate_limit::{WINDOW_FIVE_HOUR, WINDOW_SEVEN_DAY};
+    use tokenscale_core::rate_limit::{
+        SOURCE_USAGE_REPORT, WINDOW_FIVE_HOUR, WINDOW_SEVEN_DAY, WINDOW_SEVEN_DAY_MODEL,
+    };
     use tokenscale_core::RateLimitReading;
 
     use super::test_support::{cell, rate, FakeSource};
@@ -1012,6 +1508,11 @@ mod tests {
             limit_window: window.to_owned(),
             used_pct,
             resets_at: Some(now() + Duration::hours(resets_in_hours)),
+            source: tokenscale_core::rate_limit::SOURCE_STATUSLINE.to_owned(),
+            fresh_at: Some(now() - Duration::minutes(1)),
+            scope: None,
+            is_active: None,
+            severity: None,
             model: None,
             cc_version: None,
             project_dir: None,
@@ -1064,6 +1565,335 @@ mod tests {
         assert_eq!(result["pressure"], "none");
         assert!(result["notes"][0].as_str().unwrap().contains("tokenscale statusline"));
         assert!(result.get("session").is_none());
+        // Both subscription windows are listed even with nothing known.
+        let windows = result["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0]["window"], "five_hour");
+        assert_eq!(windows[0]["status"], "no_reading");
+    }
+
+    fn report_reading(window: &str, scope: Option<&str>, used_pct: f64, active: bool) -> RateLimitReading {
+        let mut reading = reading(window, used_pct, 61);
+        reading.source = SOURCE_USAGE_REPORT.to_owned();
+        reading.scope = scope.map(str::to_owned);
+        reading.is_active = Some(active);
+        reading.severity = Some("normal".to_owned());
+        reading
+    }
+
+    fn good_reader() -> crate::source::ReportReader {
+        crate::source::ReportReader {
+            enabled: true,
+            last_attempt_at: Some(now() - Duration::minutes(1)),
+            last_success_at: Some(now() - Duration::minutes(1)),
+            windows_listed: vec![
+                (WINDOW_SEVEN_DAY.to_owned(), None),
+                (WINDOW_SEVEN_DAY_MODEL.to_owned(), Some("Fable".to_owned())),
+            ],
+            extra_usage_enabled: Some(true),
+            cc_version: Some("2.1.337".to_owned()),
+            ..crate::source::ReportReader::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn budget_status_follows_the_binding_per_model_limit() {
+        // The studio on 2026-12-07: 43 percent for all models, 60 for
+        // Fable and marked active, no five-hour row, and an idle
+        // terminal session still redrawing an old five-hour figure.
+        let mut redrawn = reading(WINDOW_FIVE_HOUR, 95.0, 2);
+        redrawn.fresh_at = None;
+        let source = FakeSource {
+            readings: vec![
+                redrawn,
+                report_reading(WINDOW_SEVEN_DAY, None, 43.0, false),
+                report_reading(WINDOW_SEVEN_DAY_MODEL, Some("Fable"), 60.0, true),
+            ],
+            reader: Some(good_reader()),
+            now: Some(now()),
+            ..FakeSource::default()
+        };
+        let result = call_tool(&source, &context(), TOOL_BUDGET_STATUS, &Value::Null)
+            .await
+            .unwrap();
+
+        assert_eq!(result["stale"], false);
+        assert_eq!(result["pressure_driver"]["window"], "seven_day_model");
+        assert_eq!(result["pressure_driver"]["scope"], "Fable");
+        assert_eq!(result["pressure_driver"]["reason"], "marked_active");
+        // 60 percent with 61 of 168 hours left projects to 94: watch.
+        assert_eq!(result["pressure"], "watch");
+        assert_eq!(result["pressure_driver"]["pressure_basis"], "window_average");
+        assert!(result["advice"].as_str().unwrap().contains("Fable usage only"));
+
+        let windows = result["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 3);
+        let fable = &windows[1];
+        assert_eq!(fable["source"], "usage_report");
+        assert_eq!(fable["status"], "ok");
+        assert_eq!(fable["is_active"], true);
+        assert!(fable["projected_pct_at_reset_window_average"].as_f64().unwrap() > 90.0);
+        assert!(fable["projected_pct_at_reset_recent_burn"].is_null());
+        assert!(fable["sustainable_burn_pct_per_hour"].as_f64().unwrap() > 0.0);
+        // The redrawn five-hour figure does not stand in for a window
+        // the report no longer lists.
+        let five_hour = &windows[2];
+        assert_eq!(five_hour["window"], "five_hour");
+        assert_eq!(five_hour["status"], "not_reported");
+        assert!(five_hour["status_reason"].as_str().unwrap().contains("usage report"));
+        assert!(five_hour.get("used_pct").is_none());
+
+        assert_eq!(result["usage_report"]["status"], "ok");
+        assert_eq!(result["extra_usage"]["enabled"], true);
+        let notes = result["notes"].to_string();
+        assert!(notes.contains("Extra usage is switched on"));
+        assert!(!notes.contains("credits"));
+    }
+
+    #[tokio::test]
+    async fn budget_status_never_presents_an_old_figure_as_current() {
+        // The read failed; what is left is a figure of known age, two
+        // hours old.
+        let mut old = report_reading(WINDOW_SEVEN_DAY, None, 43.0, true);
+        old.fresh_at = Some(now() - Duration::hours(2));
+        let source = FakeSource {
+            readings: vec![old],
+            reader: Some(crate::source::ReportReader {
+                last_attempt_at: Some(now() - Duration::minutes(1)),
+                last_success_at: Some(now() - Duration::hours(2)),
+                failed: true,
+                reason: Some("Claude Code reported an error: Not logged in".to_owned()),
+                windows_listed: vec![(WINDOW_SEVEN_DAY.to_owned(), None)],
+                ..good_reader()
+            }),
+            now: Some(now()),
+            ..FakeSource::default()
+        };
+        let result = call_tool(&source, &context(), TOOL_BUDGET_STATUS, &Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(result["stale"], true);
+        assert_eq!(result["windows"][0]["status"], "stale");
+        assert_eq!(result["windows"][0]["age_minutes"], 120);
+        assert_eq!(result["usage_report"]["status"], "failed");
+        let notes = result["notes"].to_string();
+        assert!(notes.contains("Not logged in"), "{notes}");
+        assert!(notes.contains("not known to be current"), "{notes}");
+
+        // And a redraw of unknown age is unverified, never fresh.
+        let mut redrawn = reading(WINDOW_SEVEN_DAY, 18.0, 61);
+        redrawn.fresh_at = None;
+        let source = FakeSource {
+            readings: vec![redrawn],
+            reader: Some(crate::source::ReportReader::default()),
+            now: Some(now()),
+            ..FakeSource::default()
+        };
+        let result = call_tool(&source, &context(), TOOL_BUDGET_STATUS, &Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(result["stale"], true);
+        assert_eq!(result["windows"][0]["status"], "unverified");
+        assert_eq!(result["windows"][1]["status"], "not_reported");
+        assert_eq!(result["usage_report"]["status"], "off");
+        assert!(result["notes"].to_string().contains("do not assume"));
+    }
+
+    #[tokio::test]
+    async fn usage_summary_by_session_over_hours_names_the_threads() {
+        let at = |minutes: i64| Some(now() - Duration::minutes(minutes));
+        let mut gate = cell("claude-fable-5-2", "/work/repo", false, false, 30.0);
+        gate.first_event_at = at(170);
+        gate.last_event_at = at(5);
+        let mut gate_subagents = cell("claude-haiku-5-5", "/work/repo", true, false, 10.0);
+        gate_subagents.last_event_at = at(2);
+        let mut local = cell("<synthetic>", "/work/repo", false, false, 0.0);
+        local.events = 4;
+        local.events_non_billable = 4;
+        let source = FakeSource {
+            cells: vec![
+                (Some("gate".to_owned()), gate),
+                (Some("gate".to_owned()), gate_subagents),
+                (Some("gate".to_owned()), local),
+                (Some("loop".to_owned()), cell("claude-opus-5-5", "/work/repo", false, false, 60.0)),
+            ],
+            projects: vec![
+                crate::source::SessionProject {
+                    session_id: "gate".to_owned(),
+                    project_id: Some("/work/repo".to_owned()),
+                    events: 18,
+                },
+                crate::source::SessionProject {
+                    session_id: "gate".to_owned(),
+                    project_id: Some("/work/other".to_owned()),
+                    events: 2,
+                },
+                crate::source::SessionProject {
+                    session_id: "loop".to_owned(),
+                    project_id: Some("/work/repo".to_owned()),
+                    events: 10,
+                },
+                crate::source::SessionProject {
+                    session_id: "loop".to_owned(),
+                    project_id: Some("/work/a".to_owned()),
+                    events: 5,
+                },
+                crate::source::SessionProject {
+                    session_id: "loop".to_owned(),
+                    project_id: Some("/work/b".to_owned()),
+                    events: 4,
+                },
+                crate::source::SessionProject {
+                    session_id: "loop".to_owned(),
+                    project_id: Some("/work/c".to_owned()),
+                    events: 3,
+                },
+                crate::source::SessionProject {
+                    session_id: "loop".to_owned(),
+                    project_id: Some("/work/d".to_owned()),
+                    events: 2,
+                },
+                crate::source::SessionProject {
+                    session_id: "loop".to_owned(),
+                    project_id: Some("/work/e".to_owned()),
+                    events: 1,
+                },
+            ],
+            now: Some(now()),
+            ..FakeSource::default()
+        };
+        let result = call_tool(
+            &source,
+            &context(),
+            TOOL_USAGE_SUMMARY,
+            &json!({ "hours": 3, "group_by": "session" }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result["period"]["hours"], 3);
+        assert_eq!(result["group_by"], "session");
+        assert_eq!(result["total"]["cost_usd"], 100.0);
+        assert!(result.get("average_cost_usd_per_day").is_none());
+        assert_eq!(result["average_cost_usd_per_hour"], 33.33);
+        let rows = result["rows"].as_array().unwrap();
+        // Two sessions in one project directory, told apart.
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["session_id"], "loop");
+        assert_eq!(rows[0]["cost_pct"], 60.0);
+        assert_eq!(rows[0]["project"], "/work/repo");
+        // A session that roamed: the next three directories, then a count.
+        assert_eq!(rows[0]["other_projects"], json!(["/work/a", "/work/b", "/work/c"]));
+        assert_eq!(rows[0]["other_projects_more"], 2);
+        assert!(rows[1].get("other_projects_more").is_none());
+        assert_eq!(rows[1]["session_id"], "gate");
+        assert_eq!(rows[1]["models"], json!(["claude-fable-5-2", "claude-haiku-5-5"]));
+        assert_eq!(rows[1]["subagent_cost_pct"], 25.0);
+        assert_eq!(rows[1]["other_projects"], json!(["/work/other"]));
+        assert_eq!(rows[1]["events"], 20);
+        assert_eq!(rows[1]["last_event_at"], json!(now() - Duration::minutes(2)));
+        let notes = result["notes"].to_string();
+        assert!(notes.contains("4 local entries"), "{notes}");
+        assert!(!notes.contains("no price row"), "{notes}");
+    }
+
+    #[tokio::test]
+    async fn periods_are_one_of_days_hours_or_since() {
+        let source = FakeSource {
+            now: Some(now()),
+            ..FakeSource::default()
+        };
+        let since = call_tool(
+            &source,
+            &context(),
+            TOOL_USAGE_SUMMARY,
+            &json!({ "since": "2026-12-05T09:30:00Z" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(since["period"]["hours"], 3.0);
+        for arguments in [
+            json!({ "days": 1, "hours": 3 }),
+            json!({ "since": "yesterday" }),
+            json!({ "since": "2027-01-01T00:00:00Z" }),
+            json!({ "since": "2020-01-01T00:00:00Z" }),
+            json!({ "hours": 0 }),
+        ] {
+            let error = call_tool(&source, &context(), TOOL_USAGE_SUMMARY, &arguments)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ToolError::InvalidArgument(_)), "{arguments}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_usage_report_does_not_set_aside_what_it_cannot_speak_for() {
+        // A gateway spend limit read a few minutes before the report.
+        // The report never lists one, and that says nothing about it.
+        let spend_limit = tokenscale_core::rate_limit::WINDOW_SPEND_LIMIT;
+        let mut spend = reading(spend_limit, 40.0, 5);
+        spend.observed_at = now() - Duration::minutes(10);
+        spend.fresh_at = Some(spend.observed_at);
+        let source = FakeSource {
+            readings: vec![
+                spend,
+                report_reading(WINDOW_SEVEN_DAY, None, 43.0, false),
+            ],
+            reader: Some(good_reader()),
+            now: Some(now()),
+            ..FakeSource::default()
+        };
+        let result = call_tool(&source, &context(), TOOL_BUDGET_STATUS, &Value::Null)
+            .await
+            .unwrap();
+        let windows = result["windows"].as_array().unwrap();
+        assert!(
+            windows
+                .iter()
+                .any(|window| window["window"] == spend_limit && window["used_pct"] == 40.0),
+            "{windows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_cost_prices_one_more_request() {
+        let source = FakeSource {
+            cells: vec![
+                (Some("s1".to_owned()), cell("claude-fable-5-2", "/work/repo", false, false, 30.0)),
+                (Some("s1".to_owned()), cell("claude-haiku-5-5", "/work/repo", true, false, 6.0)),
+            ],
+            latest: Some(crate::source::LatestRequest {
+                at: now() - Duration::minutes(3),
+                model: "claude-fable-5-2".to_owned(),
+                context_tokens: 142_828,
+                output_tokens: 900,
+                cost_usd: 0.412_34,
+                is_priced: true,
+            }),
+            now: Some(now()),
+            ..FakeSource::default()
+        };
+        let result = call_tool(
+            &source,
+            &context(),
+            TOOL_SESSION_COST,
+            &json!({ "session_id": "s1", "hours": 3 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["period"]["hours"], 3);
+        assert_eq!(result["requests"]["count"], 20);
+        assert_eq!(result["requests"]["main_thread"], 10);
+        assert_eq!(result["requests"]["mean_cost_usd"], 1.8);
+        assert_eq!(result["requests"]["main_thread_mean_cost_usd"], 3.0);
+        assert_eq!(result["context_tokens"], 142_828);
+        assert_eq!(result["latest_main_thread_request"]["cost_usd"], 0.4123);
+        assert!(result["latest_main_thread_request"].get("is_priced").is_none());
+
+        let whole = call_tool(&source, &context(), TOOL_SESSION_COST, &json!({ "session_id": "s1" }))
+            .await
+            .unwrap();
+        assert_eq!(whole["period"], "whole session");
     }
 
     #[tokio::test]
@@ -1181,7 +2011,7 @@ mod tests {
             &source,
             &context(),
             TOOL_MODEL_RATES,
-            &json!({ "models": ["claude-haiku-4-5", "claude-nope"] }),
+            &json!({ "models": ["claude-haiku-4-5", "claude-nope", "haiku", "Opus"] }),
         )
         .await
         .unwrap();
@@ -1199,6 +2029,10 @@ mod tests {
         assert_eq!(result["relative_cost_basis"]["kind"], "blended");
         assert_eq!(result["models"][0]["model"], "claude-haiku-4-5");
         assert!(result["notes"][0].as_str().unwrap().contains("claude-nope"));
+        // An alias named in `models` is already answered above and is
+        // not reported as a missing price row.
+        let notes = result["notes"].to_string();
+        assert!(!notes.contains("\"haiku\"") && !notes.contains("Opus"), "{notes}");
     }
 
     #[tokio::test]

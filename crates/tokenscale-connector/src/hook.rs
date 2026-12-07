@@ -12,9 +12,16 @@
 //! id and any standing pressure, since the context that held them is
 //! gone.
 //!
-//! It reads only the status line's per-session state files: no
-//! database, no scan. It never blocks a prompt: every failure path
-//! prints nothing, and the caller exits 0.
+//! It reads only small files in the spool directory: each session's
+//! status line state, and the usage report collector's last read and
+//! status. No database, no scan. It never blocks a prompt: every
+//! failure path prints nothing, and the caller exits 0. Starting the
+//! collector in the background is the caller's business (the CLI does
+//! it after this returns) and is never waited on.
+//!
+//! A figure of unknown age is never announced as pressure (D13): a
+//! status line that only redraws repeats what its session last heard,
+//! which may be days old.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -24,13 +31,14 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokenscale_core::RateLimitReading;
+use tokenscale_ingest_cc::collector::read_collector_status;
 use tokenscale_ingest_cc::statusline::{
     hook_state_path, read_session_state, read_session_states, StatuslineSnapshot,
 };
 
 use crate::budget::{
     assess_window, overall_pressure, recommend, BudgetThresholds, Pressure, WindowAssessment,
-    REGIME_SUBSCRIPTION, STALE_READING_SECONDS,
+    WindowStatus, REGIME_SUBSCRIPTION,
 };
 
 const EVENT_SESSION_START: &str = "SessionStart";
@@ -73,29 +81,31 @@ fn store_memory(path: &Path, memory: &HookMemory) -> std::io::Result<()> {
     std::fs::rename(&temporary, path)
 }
 
-/// The newest reading of each window across every session's state.
+/// The most current reading of each window (name plus scope) across
+/// every session's state and the collector's last read.
 fn newest_readings(states: &[StatuslineSnapshot]) -> Vec<RateLimitReading> {
     let mut newest: Vec<RateLimitReading> = Vec::new();
     for reading in states.iter().flat_map(StatuslineSnapshot::to_readings) {
-        match newest
-            .iter_mut()
-            .find(|existing| existing.limit_window == reading.limit_window)
-        {
-            Some(existing) if existing.observed_at < reading.observed_at => *existing = reading,
+        match newest.iter_mut().find(|existing| existing.same_window(&reading)) {
+            Some(existing) if reading.is_more_current_than(existing) => *existing = reading,
             Some(_) => {}
             None => newest.push(reading),
         }
     }
-    newest.sort_by(|left, right| left.limit_window.cmp(&right.limit_window));
+    newest.sort_by(|left, right| {
+        (&left.limit_window, &left.scope).cmp(&(&right.limit_window, &right.scope))
+    });
     newest
 }
 
-fn window_label(window: &str) -> String {
-    match window {
-        "five_hour" => "5-hour window".to_owned(),
-        "seven_day" => "7-day window".to_owned(),
-        "spend_limit" => "spend limit".to_owned(),
-        other => format!("{other} window"),
+fn window_label(window: &str, scope: Option<&str>) -> String {
+    match (window, scope) {
+        ("five_hour", _) => "5-hour window".to_owned(),
+        ("seven_day", _) => "7-day window".to_owned(),
+        ("seven_day_model", Some(scope)) => format!("7-day {scope} limit"),
+        ("spend_limit", _) => "spend limit".to_owned(),
+        (other, Some(scope)) => format!("{other} window ({scope})"),
+        (other, None) => format!("{other} window"),
     }
 }
 
@@ -112,7 +122,7 @@ fn duration_label(minutes: i64) -> String {
 fn describe(assessment: &WindowAssessment) -> String {
     let mut sentence = format!(
         "{} {:.0}% used",
-        window_label(&assessment.window),
+        window_label(&assessment.window, assessment.scope.as_deref()),
         assessment.used_pct
     );
     if let Some(minutes) = assessment.minutes_to_reset {
@@ -123,12 +133,10 @@ fn describe(assessment: &WindowAssessment) -> String {
             let _ = write!(sentence, ", projected {projected:.0}% at reset");
         }
     }
-    if assessment.observed_age_minutes * 60 > STALE_READING_SECONDS {
-        let _ = write!(
-            sentence,
-            " (as of {} ago)",
-            duration_label(assessment.observed_age_minutes)
-        );
+    if assessment.status == WindowStatus::Stale {
+        if let Some(age) = assessment.age_minutes {
+            let _ = write!(sentence, " (as of {} ago)", duration_label(age));
+        }
     }
     sentence.push('.');
     sentence
@@ -136,7 +144,9 @@ fn describe(assessment: &WindowAssessment) -> String {
 
 /// The notice level a window is at, as the suffix of its memory key.
 fn window_level(assessment: &WindowAssessment, thresholds: &BudgetThresholds) -> Option<&'static str> {
-    if assessment.reset_since_observation {
+    // A window that has reset, or a figure nobody can date, is not
+    // grounds for a notice.
+    if assessment.reset_since_observation || assessment.status == WindowStatus::Unverified {
         None
     } else if assessment.used_pct >= thresholds.window_critical_pct {
         Some("critical")
@@ -163,7 +173,10 @@ fn window_key(assessment: &WindowAssessment, level: &str) -> String {
     let instance = assessment
         .resets_at
         .map_or(0, |resets_at| resets_at.timestamp() / 60);
-    format!("{}:{}:{}", assessment.window, instance, level)
+    match &assessment.scope {
+        Some(scope) => format!("{}/{}:{}:{}", assessment.window, scope, instance, level),
+        None => format!("{}:{}:{}", assessment.window, instance, level),
+    }
 }
 
 /// Which doubling of the session cost threshold a cost has reached:
@@ -198,8 +211,23 @@ pub fn run_hook(input: &str, settings: &HookSettings, now: DateTime<Utc>) -> Opt
         .iter()
         .flat_map(|spool_dir| read_session_states(spool_dir))
         .collect();
+    // A usage report newer than a reading, and not listing its window,
+    // replaces it: Claude Code drops a limit that no longer applies.
+    let report = read_collector_status(memory_dir);
+    let superseded = |reading: &RateLimitReading| {
+        report.as_ref().is_some_and(|report| {
+            report.last_success_at.is_some_and(|read_at| {
+                tokenscale_core::rate_limit::usage_report_covers(&reading.limit_window)
+                    && reading.fresh_at.is_none_or(|fresh_at| fresh_at < read_at)
+                    && !report.windows_listed.iter().any(|key| {
+                        key.window == reading.limit_window && key.scope == reading.scope
+                    })
+            })
+        })
+    };
     let assessments: Vec<WindowAssessment> = newest_readings(&states)
         .iter()
+        .filter(|reading| !superseded(reading))
         .map(|reading| assess_window(reading, &[], now, &settings.thresholds))
         .collect();
 
@@ -261,7 +289,7 @@ pub fn run_hook(input: &str, settings: &HookSettings, now: DateTime<Utc>) -> Opt
     if is_session_start || !memory.announced {
         memory.announced = true;
         sentences.push(format!(
-            "tokenscale session_id: {session_id} (pass it as session_id to the tokenscale tools; budget_status has detail)."
+            "tokenscale session_id: {session_id} (pass it as session_id to the tokenscale tools; budget_status has detail). If those tools are not loaded in this session, `tokenscale budget status --session-id {session_id}` in a shell gives the same answer."
         ));
     } else if !sentences.is_empty() {
         sentences.push("The tokenscale budget_status tool has detail.".to_owned());
@@ -291,7 +319,7 @@ pub fn run_hook(input: &str, settings: &HookSettings, now: DateTime<Utc>) -> Opt
 #[cfg(test)]
 mod tests {
     use chrono::{Duration, TimeZone};
-    use tokenscale_ingest_cc::statusline::{record_snapshot, WindowReading};
+    use tokenscale_ingest_cc::statusline::{self, WindowReading};
 
     use super::*;
 
@@ -301,8 +329,14 @@ mod tests {
 
     fn snapshot(session: &str, five_hour_pct: f64, cost: f64) -> StatuslineSnapshot {
         StatuslineSnapshot {
-            v: 1,
+            v: statusline::SPOOL_FORMAT_VERSION,
             observed_at: now(),
+            source: tokenscale_core::rate_limit::SOURCE_STATUSLINE.to_owned(),
+            fresh_at: None,
+            values_changed_at: None,
+            spooled_at: None,
+            extra_usage_enabled: None,
+            usage_report: None,
             host: "studio".to_owned(),
             session_id: session.to_owned(),
             cc_version: None,
@@ -323,6 +357,9 @@ mod tests {
                     used_usd: None,
                     limit_usd: None,
                     period: None,
+                    scope: None,
+                    is_active: None,
+                    severity: None,
                 },
                 WindowReading {
                     window: "seven_day".to_owned(),
@@ -331,9 +368,25 @@ mod tests {
                     used_usd: None,
                     limit_usd: None,
                     period: None,
+                    scope: None,
+                    is_active: None,
+                    severity: None,
                 },
             ],
         }
+    }
+
+    /// Record a snapshot the way a live session produces one: a status
+    /// line run at session start with no windows yet, then this one, so
+    /// the values are known current (D13).
+    fn record_snapshot(dir: &Path, snapshot: &StatuslineSnapshot) -> std::io::Result<bool> {
+        if read_session_state(dir, &snapshot.session_id).is_none() {
+            let mut opening = snapshot.clone();
+            opening.windows.clear();
+            opening.session_cost_usd = None;
+            statusline::record_snapshot(dir, &opening)?;
+        }
+        statusline::record_snapshot(dir, snapshot)
     }
 
     fn settings(dir: &Path) -> HookSettings {
@@ -520,5 +573,63 @@ mod tests {
         assert_eq!(duration_label(45), "45m");
         assert_eq!(duration_label(150), "2h30m");
         assert_eq!(duration_label(3 * 1440 + 125), "3d2h");
+    }
+
+    #[test]
+    fn a_redraw_of_unknown_age_is_never_announced_as_pressure() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(dir.path());
+        // An idle terminal session, first seen already at 95 percent:
+        // nothing says when that was true.
+        statusline::record_snapshot(dir.path(), &snapshot("idle", 95.0, 1.0)).unwrap();
+        let text = context_of(&run_hook(&prompt("mine"), &settings, now()).unwrap());
+        assert!(text.contains("session_id: mine"), "{text}");
+        assert!(!text.contains("95%"), "{text}");
+        assert!(text.contains("tokenscale budget status --session-id mine"), "{text}");
+    }
+
+    #[test]
+    fn a_per_model_limit_from_the_usage_report_is_named() {
+        use tokenscale_core::rate_limit::{SOURCE_USAGE_REPORT, WINDOW_SEVEN_DAY_MODEL};
+        use tokenscale_ingest_cc::collector::COLLECTOR_SESSION_ID;
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(dir.path());
+        let mut report = snapshot(COLLECTOR_SESSION_ID, 10.0, 0.0);
+        report.source = SOURCE_USAGE_REPORT.to_owned();
+        report.session_cost_usd = None;
+        report.project_dir = None;
+        report.windows = vec![
+            WindowReading {
+                window: "seven_day".to_owned(),
+                used_pct: 43.0,
+                resets_at: Some((now() + Duration::days(3)).timestamp()),
+                used_usd: None,
+                limit_usd: None,
+                period: None,
+                scope: None,
+                is_active: Some(false),
+                severity: Some("normal".to_owned()),
+            },
+            WindowReading {
+                window: WINDOW_SEVEN_DAY_MODEL.to_owned(),
+                used_pct: 74.0,
+                resets_at: Some((now() + Duration::days(3)).timestamp()),
+                used_usd: None,
+                limit_usd: None,
+                period: None,
+                scope: Some("Fable".to_owned()),
+                is_active: Some(true),
+                severity: Some("normal".to_owned()),
+            },
+        ];
+        // A usage report is current when read; no warm-up needed.
+        statusline::record_snapshot(dir.path(), &report).unwrap();
+
+        let text = context_of(&run_hook(&prompt("s1"), &settings, now()).unwrap());
+        assert!(text.contains("7-day Fable limit 74% used"), "{text}");
+        assert!(!text.contains("43%"), "{text}");
+        // Said once for this limit and instance.
+        assert_eq!(run_hook(&prompt("s1"), &settings, now()), None);
     }
 }

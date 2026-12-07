@@ -33,9 +33,15 @@ use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokenscale_core::rate_limit::{WINDOW_FIVE_HOUR, WINDOW_SEVEN_DAY, WINDOW_SPEND_LIMIT};
+use tokenscale_core::rate_limit::{
+    SOURCE_STATUSLINE, SOURCE_USAGE_REPORT, WINDOW_FIVE_HOUR, WINDOW_SEVEN_DAY,
+    WINDOW_SEVEN_DAY_MODEL, WINDOW_SPEND_LIMIT,
+};
 use tokenscale_core::RateLimitReading;
-use tokenscale_store::{get_file_state, insert_rate_limit_readings, upsert_file_state, Database};
+use tokenscale_store::{
+    get_file_state, insert_rate_limit_readings, insert_usage_report_capture, upsert_file_state,
+    Database,
+};
 use tracing::{debug, warn};
 
 use crate::error::Result;
@@ -48,7 +54,27 @@ const SPOOL_SOURCE_KIND: &str = "claude_code_statusline";
 
 /// Spool line format version. Bump when a field changes meaning; the
 /// reader skips lines with a version it does not know.
-const SPOOL_FORMAT_VERSION: u32 = 1;
+///
+/// Version 2 (v0.1.30) adds `source`, `fresh_at`, `values_changed_at`,
+/// scoped windows, and the kept usage report. A version 1 line or state
+/// file still reads: it has no `fresh_at`, which is exactly what is
+/// true of it (D13).
+pub const SPOOL_FORMAT_VERSION: u32 = 2;
+
+fn is_known_format(version: u32) -> bool {
+    (1..=SPOOL_FORMAT_VERSION).contains(&version)
+}
+
+fn default_source() -> String {
+    SOURCE_STATUSLINE.to_owned()
+}
+
+/// While a source keeps confirming an unchanged value, one spool line is
+/// still written this often. Without it the database could not tell a
+/// value that stood still from a stretch in which nothing was read, and
+/// a rise during the unread stretch would be charged to whatever period
+/// came after it.
+const CONFIRMATION_INTERVAL_MINUTES: i64 = 30;
 
 /// Per-session state files older than this are removed during ingest.
 const SESSION_STATE_RETENTION_DAYS: u64 = 30;
@@ -67,14 +93,42 @@ pub struct WindowReading {
     pub limit_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub period: Option<String>,
+    /// What a scoped window is scoped to (a model display name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Claude Code marks the limit that binds. Usage report only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_active: Option<bool>,
+    /// Claude Code's severity word. Usage report only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
 }
 
 /// One status line invocation, reduced to what tokenscale keeps. This is
-/// both the spool line and the per-session state file.
+/// both the spool line and the per-session state file. The usage report
+/// collector writes the same shape under its own session id, so every
+/// reader of the spool sees both sources the same way.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatuslineSnapshot {
     pub v: u32,
+    /// When this was written. For the status line that is when it last
+    /// redrew, which says nothing about how current the values are.
     pub observed_at: DateTime<Utc>,
+    /// Where the readings came from: one of the `SOURCE_*` constants.
+    #[serde(default = "default_source")]
+    pub source: String,
+    /// When the values were last known to be current (D13). Stamped by
+    /// [`record_snapshot`], never by the parser. `None` is unknown.
+    #[serde(default)]
+    pub fresh_at: Option<DateTime<Utc>>,
+    /// When a window value last differed from the snapshot before it.
+    #[serde(default)]
+    pub values_changed_at: Option<DateTime<Utc>>,
+    /// When this session (or the collector) last wrote a spool line.
+    /// Kept in the state file so the next run knows whether a
+    /// confirmation line is due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spooled_at: Option<DateTime<Utc>>,
     pub host: String,
     pub session_id: String,
     #[serde(default)]
@@ -97,6 +151,14 @@ pub struct StatuslineSnapshot {
     pub session_api_duration_ms: Option<i64>,
     #[serde(default)]
     pub windows: Vec<WindowReading>,
+    /// Usage report only: whether the account has extra usage switched
+    /// on, so that work past a limit may bill as metered spend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_usage_enabled: Option<bool>,
+    /// Usage report only: the report as Claude Code printed it, kept so
+    /// a change of format can be re-read later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_report: Option<Value>,
 }
 
 impl StatuslineSnapshot {
@@ -116,16 +178,36 @@ impl StatuslineSnapshot {
         };
         let session_id = string_at("/session_id").filter(|id| !id.is_empty())?;
 
+        // The documented windows first, in a fixed order, then any other
+        // block that carries a percentage: a window this build has no
+        // name for is kept under Claude Code's own key, not dropped.
+        let known = [WINDOW_FIVE_HOUR, WINDOW_SEVEN_DAY, WINDOW_SPEND_LIMIT];
+        let mut window_names: Vec<String> = known.iter().map(|name| (*name).to_owned()).collect();
+        if let Some(blocks) = document.pointer("/rate_limits").and_then(Value::as_object) {
+            let mut others: Vec<String> = blocks
+                .keys()
+                .filter(|key| !known.contains(&key.as_str()))
+                .cloned()
+                .collect();
+            others.sort();
+            window_names.extend(others);
+        }
         let mut windows = Vec::new();
-        for window in [WINDOW_FIVE_HOUR, WINDOW_SEVEN_DAY, WINDOW_SPEND_LIMIT] {
-            let Some(block) = document.pointer(&format!("/rate_limits/{window}")) else {
+        for window in window_names {
+            let Some(block) = document
+                .pointer("/rate_limits")
+                .and_then(|blocks| blocks.get(&window))
+            else {
                 continue;
             };
             let Some(used_pct) = block.get("used_percentage").and_then(Value::as_f64) else {
                 continue;
             };
             windows.push(WindowReading {
-                window: window.to_owned(),
+                scope: None,
+                is_active: None,
+                severity: None,
+                window,
                 used_pct,
                 resets_at: block.get("resets_at").and_then(Value::as_i64),
                 used_usd: block.get("used_usd").and_then(Value::as_f64),
@@ -140,6 +222,12 @@ impl StatuslineSnapshot {
         Some(Self {
             v: SPOOL_FORMAT_VERSION,
             observed_at: now,
+            source: SOURCE_STATUSLINE.to_owned(),
+            fresh_at: None,
+            values_changed_at: None,
+            spooled_at: None,
+            extra_usage_enabled: None,
+            usage_report: None,
             host: host.to_owned(),
             session_id,
             cc_version: string_at("/version"),
@@ -164,7 +252,11 @@ impl StatuslineSnapshot {
     /// Whether this snapshot is worth a spool line given the session's
     /// previous one. Cost and durations move on every message and are
     /// not triggers; a utilization value, the model, fast mode, or the
-    /// effort level changing is. A snapshot with no windows (not a
+    /// effort level changing is, and so is the values becoming known
+    /// current for the first time. An unchanged value that has just been
+    /// confirmed current is spooled again once per
+    /// [`CONFIRMATION_INTERVAL_MINUTES`], so the database records that
+    /// it was still being read. A snapshot with no windows (not a
     /// subscriber, or before the first API response) is never spooled.
     #[must_use]
     pub fn is_worth_spooling(&self, previous: Option<&Self>) -> bool {
@@ -176,7 +268,77 @@ impl StatuslineSnapshot {
                 || self.model_id != previous.model_id
                 || self.fast_mode != previous.fast_mode
                 || self.effort != previous.effort
+                || (self.fresh_at.is_some() && previous.fresh_at.is_none())
+                || self.is_confirmation_due(previous)
         })
+    }
+
+    /// Whether the values were confirmed current by this very snapshot
+    /// and the last spool line is old enough for a confirmation line.
+    fn is_confirmation_due(&self, previous: &Self) -> bool {
+        self.fresh_at == Some(self.observed_at)
+            && previous.spooled_at.is_none_or(|spooled_at| {
+                self.observed_at - spooled_at
+                    >= chrono::Duration::minutes(CONFIRMATION_INTERVAL_MINUTES)
+            })
+    }
+
+    /// This snapshot with `fresh_at` and `values_changed_at` filled in
+    /// from the snapshot the same session (or the collector) wrote
+    /// before it (D13).
+    ///
+    /// A usage report is read from Anthropic each time, so it is current
+    /// when it is read. A status line is not: it redraws on timers and
+    /// repeats what the session last heard, so it is current only when
+    /// the session shows API activity since the previous snapshot (its
+    /// API time, its cost, or a window value moved). With nothing to
+    /// compare against, a status line's age is unknown. That is the
+    /// case for a session that was already running when the status line
+    /// was installed, which is how three idle sessions once supplied a
+    /// days-old percentage under a current timestamp.
+    #[must_use]
+    pub fn stamped(&self, previous: Option<&Self>) -> Self {
+        let mut stamped = self.clone();
+        stamped.spooled_at = previous.and_then(|previous| previous.spooled_at);
+        // A window missing from this snapshot is not news: Claude Code
+        // drops a window from the status line when its reset time
+        // passes, with no word from Anthropic. Only a window that is
+        // new or reads differently is.
+        let windows_changed = previous.is_none_or(|previous| {
+            self.windows.iter().any(|window| !previous.windows.contains(window))
+        });
+        stamped.values_changed_at = if windows_changed {
+            Some(self.observed_at)
+        } else {
+            previous.and_then(|previous| previous.values_changed_at)
+        };
+        stamped.fresh_at = if self.source == SOURCE_USAGE_REPORT {
+            Some(self.observed_at)
+        } else {
+            match previous {
+                None => None,
+                Some(previous) => {
+                    // A counter that went down is a session starting
+                    // over (a resume), not a response from Anthropic.
+                    let rose = |before: Option<f64>, after: Option<f64>| {
+                        matches!((before, after), (Some(before), Some(after)) if after > before)
+                    };
+                    #[allow(clippy::cast_precision_loss)]
+                    let api_time = |snapshot: &Self| {
+                        snapshot.session_api_duration_ms.map(|milliseconds| milliseconds as f64)
+                    };
+                    let active = windows_changed
+                        || rose(api_time(previous), api_time(self))
+                        || rose(previous.session_cost_usd, self.session_cost_usd);
+                    if active {
+                        Some(self.observed_at)
+                    } else {
+                        previous.fresh_at
+                    }
+                }
+            }
+        };
+        stamped
     }
 
     /// Expand into one database row per window.
@@ -193,6 +355,11 @@ impl StatuslineSnapshot {
                 resets_at: window
                     .resets_at
                     .and_then(|seconds| Utc.timestamp_opt(seconds, 0).single()),
+                source: self.source.clone(),
+                fresh_at: self.fresh_at,
+                scope: window.scope.clone(),
+                is_active: window.is_active,
+                severity: window.severity.clone(),
                 model: self.model_id.clone(),
                 cc_version: self.cc_version.clone(),
                 project_dir: self.project_dir.clone(),
@@ -252,7 +419,7 @@ pub fn read_session_states(spool_dir: &Path) -> Vec<StatuslineSnapshot> {
         .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("json"))
         .filter_map(|path| std::fs::read(path).ok())
         .filter_map(|bytes| serde_json::from_slice::<StatuslineSnapshot>(&bytes).ok())
-        .filter(|snapshot| snapshot.v == SPOOL_FORMAT_VERSION)
+        .filter(|snapshot| is_known_format(snapshot.v))
         .collect()
 }
 
@@ -261,7 +428,7 @@ pub fn read_session_states(spool_dir: &Path) -> Vec<StatuslineSnapshot> {
 pub fn read_session_state(spool_dir: &Path, session_id: &str) -> Option<StatuslineSnapshot> {
     let bytes = std::fs::read(session_state_path(spool_dir, session_id)).ok()?;
     let snapshot: StatuslineSnapshot = serde_json::from_slice(&bytes).ok()?;
-    (snapshot.v == SPOOL_FORMAT_VERSION).then_some(snapshot)
+    is_known_format(snapshot.v).then_some(snapshot)
 }
 
 /// Path of the nudge hook's per-session memory (what it has already
@@ -287,9 +454,11 @@ pub fn spool_file_path(spool_dir: &Path, snapshot: &StatuslineSnapshot) -> PathB
     ))
 }
 
-/// Persist one snapshot: always refresh the session state file, and
-/// append to the spool when [`StatuslineSnapshot::is_worth_spooling`].
-/// Returns whether a spool line was written.
+/// Persist one snapshot: stamp it against the session's previous one
+/// ([`StatuslineSnapshot::stamped`]), always refresh the session state
+/// file, and append to the spool when
+/// [`StatuslineSnapshot::is_worth_spooling`]. Returns whether a spool
+/// line was written.
 ///
 /// Synchronous on purpose. The status line process does this and exits;
 /// there is nothing to interleave with.
@@ -302,8 +471,13 @@ pub fn record_snapshot(spool_dir: &Path, snapshot: &StatuslineSnapshot) -> std::
     let previous: Option<StatuslineSnapshot> = std::fs::read(&state_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let mut snapshot = snapshot.stamped(previous.as_ref());
 
     let spooled = snapshot.is_worth_spooling(previous.as_ref());
+    if spooled {
+        snapshot.spooled_at = Some(snapshot.observed_at);
+    }
+    let snapshot = &snapshot;
     if spooled {
         let mut line = serde_json::to_vec(snapshot).map_err(std::io::Error::other)?;
         line.push(b'\n');
@@ -347,9 +521,13 @@ where
     for window in &snapshot.windows {
         let label = match window.window.as_str() {
             WINDOW_FIVE_HOUR => "5h",
-            WINDOW_SEVEN_DAY => "7d",
+            WINDOW_SEVEN_DAY | WINDOW_SEVEN_DAY_MODEL => "7d",
             WINDOW_SPEND_LIMIT => "spend",
             other => other,
+        };
+        let label = match &window.scope {
+            Some(scope) => format!("{label} {scope}"),
+            None => label.to_owned(),
         };
         let mut segment = format!("{label} {:.0}%", window.used_pct);
         if let Some(reset) = window
@@ -442,13 +620,22 @@ pub async fn ingest_statusline_spool(
             };
 
             let mut readings = Vec::new();
+            let mut reports = Vec::new();
             for line in contents.lines() {
                 if line.trim().is_empty() {
                     continue;
                 }
                 match serde_json::from_str::<StatuslineSnapshot>(line) {
-                    Ok(snapshot) if snapshot.v == SPOOL_FORMAT_VERSION => {
+                    Ok(snapshot) if is_known_format(snapshot.v) => {
                         readings.extend(snapshot.to_readings());
+                        if let Some(report) = &snapshot.usage_report {
+                            reports.push((
+                                snapshot.observed_at,
+                                snapshot.host.clone(),
+                                snapshot.cc_version.clone(),
+                                report.to_string(),
+                            ));
+                        }
                     }
                     // A newer format, or a torn final line from an
                     // append in progress. The file's length changes when
@@ -458,6 +645,10 @@ pub async fn ingest_statusline_spool(
             }
 
             summary.readings_inserted += insert_rate_limit_readings(database, &readings).await?;
+            for (observed_at, host, cc_version, report) in &reports {
+                insert_usage_report_capture(database, *observed_at, host, cc_version.as_deref(), report)
+                    .await?;
+            }
             summary.files_parsed += 1;
             upsert_file_state(database, SPOOL_SOURCE_KIND, &path_string, mtime_ns, len).await?;
             debug!(path = %path_string, readings = readings.len(), "ingested status line spool file");
@@ -607,7 +798,14 @@ mod tests {
         let mut same_limits = first.clone();
         same_limits.session_cost_usd = Some(2.5);
         same_limits.observed_at = now() + chrono::Duration::seconds(10);
-        assert!(!record_snapshot(spool.path(), &same_limits).unwrap());
+        // The first sighting had no known age. This one shows activity
+        // (the cost moved), so the values are now known current, which
+        // is worth one line.
+        assert!(record_snapshot(spool.path(), &same_limits).unwrap());
+
+        let mut redraw = same_limits.clone();
+        redraw.observed_at = now() + chrono::Duration::seconds(15);
+        assert!(!record_snapshot(spool.path(), &redraw).unwrap());
 
         let mut moved = same_limits.clone();
         moved.windows[1].used_pct = 41.9;
@@ -620,14 +818,19 @@ mod tests {
             "snapshots-studio-2025-02.jsonl"
         );
         let lines = std::fs::read_to_string(&spool_file).unwrap();
-        assert_eq!(lines.lines().count(), 2);
+        assert_eq!(lines.lines().count(), 3);
 
-        // State holds the latest snapshot, including the cost-only update.
+        // State holds the latest snapshot, including the cost-only update,
+        // stamped: the session showed activity, so the values are current.
         let state: StatuslineSnapshot = serde_json::from_slice(
             &std::fs::read(session_state_path(spool.path(), &first.session_id)).unwrap(),
         )
         .unwrap();
-        assert_eq!(state, moved);
+        let mut expected = moved.clone();
+        expected.fresh_at = Some(moved.observed_at);
+        expected.values_changed_at = Some(moved.observed_at);
+        expected.spooled_at = Some(moved.observed_at);
+        assert_eq!(state, expected);
         // No temporary file left behind.
         let leftovers: Vec<_> = std::fs::read_dir(spool.path().join("sessions"))
             .unwrap()
@@ -715,5 +918,131 @@ mod tests {
             five_hour.resets_at,
             Some(Utc.timestamp_opt(1_738_425_600, 0).unwrap())
         );
+    }
+
+    #[test]
+    fn a_redraw_never_makes_old_values_look_current() {
+        let spool = TempDir::new().unwrap();
+        // A session that was already running when the status line was
+        // installed: first sighting, age unknown.
+        let idle = documented_snapshot();
+        record_snapshot(spool.path(), &idle).unwrap();
+        let state = read_session_state(spool.path(), &idle.session_id).unwrap();
+        assert_eq!(state.fresh_at, None);
+
+        // Twelve hours of redraws with nothing moving.
+        let mut redraw = idle.clone();
+        redraw.observed_at = now() + chrono::Duration::hours(12);
+        record_snapshot(spool.path(), &redraw).unwrap();
+        let state = read_session_state(spool.path(), &idle.session_id).unwrap();
+        assert_eq!(state.observed_at, redraw.observed_at);
+        assert_eq!(state.fresh_at, None);
+        assert_eq!(state.values_changed_at, Some(idle.observed_at));
+        assert!(state.to_readings().iter().all(|reading| reading.fresh_at.is_none()));
+
+        // The session answers a prompt: API time moves, values are current.
+        let mut active = redraw.clone();
+        active.observed_at = now() + chrono::Duration::hours(13);
+        active.session_api_duration_ms = Some(9_999);
+        record_snapshot(spool.path(), &active).unwrap();
+        let state = read_session_state(spool.path(), &idle.session_id).unwrap();
+        assert_eq!(state.fresh_at, Some(active.observed_at));
+
+        // And a later redraw keeps that time instead of advancing it.
+        let mut later = active.clone();
+        later.observed_at = now() + chrono::Duration::hours(20);
+        record_snapshot(spool.path(), &later).unwrap();
+        let state = read_session_state(spool.path(), &idle.session_id).unwrap();
+        assert_eq!(state.fresh_at, Some(active.observed_at));
+    }
+
+    #[test]
+    fn a_window_dropping_out_or_a_counter_resetting_is_not_activity() {
+        let spool = TempDir::new().unwrap();
+        let idle = documented_snapshot();
+        record_snapshot(spool.path(), &idle).unwrap();
+
+        // The five-hour window's reset passes and Claude Code stops
+        // sending it. The seven-day figure is as old as it ever was.
+        let mut dropped = idle.clone();
+        dropped.observed_at = now() + chrono::Duration::hours(6);
+        dropped.windows.remove(0);
+        record_snapshot(spool.path(), &dropped).unwrap();
+        let state = read_session_state(spool.path(), &idle.session_id).unwrap();
+        assert_eq!(state.windows.len(), 1);
+        assert_eq!(state.fresh_at, None);
+        assert_eq!(state.values_changed_at, Some(idle.observed_at));
+
+        // The session is resumed and its counters start over.
+        let mut resumed = dropped.clone();
+        resumed.observed_at = now() + chrono::Duration::hours(7);
+        resumed.session_cost_usd = Some(0.0);
+        resumed.session_api_duration_ms = Some(0);
+        record_snapshot(spool.path(), &resumed).unwrap();
+        let state = read_session_state(spool.path(), &idle.session_id).unwrap();
+        assert_eq!(state.fresh_at, None);
+
+        // Its first response moves them up: now the values are current.
+        let mut answered = resumed.clone();
+        answered.observed_at = now() + chrono::Duration::hours(8);
+        answered.session_api_duration_ms = Some(1_200);
+        record_snapshot(spool.path(), &answered).unwrap();
+        let state = read_session_state(spool.path(), &idle.session_id).unwrap();
+        assert_eq!(state.fresh_at, Some(answered.observed_at));
+    }
+
+    #[test]
+    fn an_unchanged_value_still_being_read_is_confirmed_every_half_hour() {
+        let spool = TempDir::new().unwrap();
+        let mut report = documented_snapshot();
+        report.source = SOURCE_USAGE_REPORT.to_owned();
+        report.session_id = "usage-report".to_owned();
+        let at = |minutes: i64| now() + chrono::Duration::minutes(minutes);
+
+        let record = |minutes: i64| {
+            let mut read = report.clone();
+            read.observed_at = at(minutes);
+            record_snapshot(spool.path(), &read).unwrap()
+        };
+        assert!(record(0), "the first read is spooled");
+        assert!(!record(10), "the same values ten minutes on are not");
+        assert!(!record(20));
+        assert!(record(30), "half an hour on, one confirmation line");
+        assert!(!record(40));
+        assert!(record(60));
+
+        // A status line that only redraws confirms nothing, however long
+        // it goes on.
+        let idle = documented_snapshot();
+        assert!(record_snapshot(spool.path(), &idle).unwrap());
+        for hours in [1, 5, 12] {
+            let mut redraw = idle.clone();
+            redraw.observed_at = now() + chrono::Duration::hours(hours);
+            assert!(!record_snapshot(spool.path(), &redraw).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_version_one_state_file_reads_with_unknown_age() {
+        let spool = TempDir::new().unwrap();
+        let path = session_state_path(spool.path(), "old");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            br#"{"v":1,"observed_at":"2026-12-06T15:15:18Z","host":"studio","session_id":"old","windows":[{"window":"seven_day","used_pct":18.0,"resets_at":1796882400}]}"#,
+        )
+        .unwrap();
+        let state = read_session_state(spool.path(), "old").unwrap();
+        assert_eq!(state.source, SOURCE_STATUSLINE);
+        assert_eq!(state.fresh_at, None);
+        assert_eq!(read_session_states(spool.path()).len(), 1);
+    }
+
+    #[test]
+    fn keeps_a_rate_limit_block_it_has_no_name_for() {
+        let input = r#"{"session_id":"s1","rate_limits":{"seven_day":{"used_percentage":40,"resets_at":1738857600},"seven_day_opus":{"used_percentage":71,"resets_at":1738857600},"note":"text"}}"#;
+        let snapshot = StatuslineSnapshot::from_claude_code_json(input, "studio", now()).unwrap();
+        let names: Vec<&str> = snapshot.windows.iter().map(|window| window.window.as_str()).collect();
+        assert_eq!(names, vec![WINDOW_SEVEN_DAY, "seven_day_opus"]);
     }
 }

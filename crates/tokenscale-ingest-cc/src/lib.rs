@@ -20,6 +20,7 @@
 //! line and log a warning rather than crashing the scan.
 
 mod backfill;
+pub mod collector;
 mod error;
 mod parser;
 mod scan;

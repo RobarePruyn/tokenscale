@@ -56,6 +56,9 @@ pub enum RefreshScope {
 pub enum UsageGrouping {
     None,
     Project,
+    /// One group per session. Several sessions can share a project
+    /// directory, so this is the grain that says which thread spent.
+    Session,
 }
 
 /// Which usage to return.
@@ -83,6 +86,9 @@ pub struct UsageCell {
     pub cache_write_1h_tokens: u64,
     pub cost_usd: f64,
     pub events_missing_pricing: u64,
+    /// Local entries with a placeholder model (`<synthetic>`): no
+    /// request was made and nothing was billed.
+    pub events_non_billable: u64,
     /// Events with no subagent flag recorded; they are counted as
     /// main-thread traffic.
     pub events_missing_captures: u64,
@@ -133,6 +139,52 @@ pub struct SessionReport {
     pub api_duration_ms: Option<i64>,
 }
 
+/// How many events a session has in one project directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionProject {
+    pub session_id: String,
+    pub project_id: Option<String>,
+    pub events: u64,
+}
+
+/// A session's most recent main-thread request.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LatestRequest {
+    pub at: DateTime<Utc>,
+    pub model: String,
+    /// Tokens the request sent (input, cache reads, cache writes): the
+    /// size of the thread's context at that request.
+    pub context_tokens: u64,
+    pub output_tokens: u64,
+    /// List price of that one request.
+    pub cost_usd: f64,
+    #[serde(skip)]
+    pub is_priced: bool,
+}
+
+/// The state of a source's usage report reader (the collector), for
+/// sources that have one (D14).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ReportReader {
+    /// Whether reading is switched on for this installation.
+    pub enabled: bool,
+    pub last_attempt_at: Option<DateTime<Utc>>,
+    pub last_success_at: Option<DateTime<Utc>>,
+    /// The last attempt failed.
+    pub failed: bool,
+    /// The reader stopped itself (a read used tokens).
+    pub suspended: bool,
+    /// Why it failed or is suspended, or a caveat on a good read.
+    pub reason: Option<String>,
+    /// `(window, scope)` of every window the last good report listed.
+    pub windows_listed: Vec<(String, Option<String>)>,
+    /// Rows of the last good report that were not understood.
+    pub rows_skipped: Vec<String>,
+    /// Whether the account has extra usage switched on.
+    pub extra_usage_enabled: Option<bool>,
+    pub cc_version: Option<String>,
+}
+
 /// One priced model, as of a date.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelRate {
@@ -167,16 +219,30 @@ pub trait BudgetDataSource {
     /// tool.
     async fn refresh(&self, scope: RefreshScope) -> Freshness;
 
-    /// The newest reading of each utilization window, whichever session
-    /// or machine observed it.
+    /// The most current reading of each utilization window (a window is
+    /// a name plus a scope), whichever session, machine, or source
+    /// supplied it. A reading of known age beats one of unknown age.
     async fn latest_windows(&self) -> SourceResult<Vec<RateLimitReading>>;
 
-    /// A window's readings at or after `since`, oldest first.
+    /// The readings of one window (`window` plus `scope`) known current
+    /// at or after `since`, oldest first. Readings of unknown age are
+    /// left out (D13).
     async fn window_history(
         &self,
         window: &str,
+        scope: Option<&str>,
         since: DateTime<Utc>,
     ) -> SourceResult<Vec<WindowPoint>>;
+
+    /// The state of the usage report reader, or `None` when this source
+    /// has no such reader.
+    fn report_reader(&self) -> Option<ReportReader>;
+
+    /// Which project directories the matching sessions worked in.
+    async fn session_projects(&self, query: &UsageQuery) -> SourceResult<Vec<SessionProject>>;
+
+    /// A session's most recent main-thread request, priced.
+    async fn latest_request(&self, session_id: &str) -> SourceResult<Option<LatestRequest>>;
 
     /// List-price usage for the matching events.
     async fn usage(

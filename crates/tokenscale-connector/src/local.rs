@@ -17,21 +17,26 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use tokenscale_core::{PricingFile, RateLimitReading};
+use tokenscale_ingest_cc::collector::{
+    is_collection_due, read_collector_snapshot, read_collector_status, run_collector,
+    CollectorMode, CollectorOutcome, CollectorSettings,
+};
 use tokenscale_ingest_cc::run_scan_multi;
 use tokenscale_ingest_cc::statusline::{
     ingest_statusline_spool, read_session_state, read_session_states, StatuslineSnapshot,
 };
 use tokenscale_store::{
-    latest_rate_limit_readings, most_recent_scan_at, rate_limit_history, usage_cost_rows,
-    Database, UsageFilter, UsageGroupBy,
+    latest_rate_limit_readings, most_recent_scan_at, rate_limit_history, session_latest_request,
+    session_project_rows, usage_cost_rows, Database, UsageFilter, UsageGroupBy,
 };
 use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::budget::WindowPoint;
 use crate::source::{
-    BudgetDataSource, Freshness, InferredSession, ModelRate, RateCard, RefreshScope,
-    SessionReport, SourceError, SourceResult, UsageCell, UsageGrouping, UsageQuery,
+    BudgetDataSource, Freshness, InferredSession, LatestRequest, ModelRate, RateCard,
+    RefreshScope, ReportReader, SessionProject, SessionReport, SourceError, SourceResult,
+    UsageCell, UsageGrouping, UsageQuery,
 };
 
 /// Ingest source kind of Claude Code transcripts in `_ingest_file_state`.
@@ -49,6 +54,9 @@ const INFERENCE_MAX_AGE_HOURS: i64 = 12;
 /// make inference ambiguous.
 const INFERENCE_AMBIGUITY_MINUTES: i64 = 30;
 
+/// The longest a tool call waits on a usage report read it started.
+const ON_DEMAND_READ_LIMIT: Duration = Duration::from_secs(15);
+
 /// What the local source needs to know about this installation.
 #[derive(Debug, Clone)]
 pub struct LocalSourceSettings {
@@ -59,6 +67,11 @@ pub struct LocalSourceSettings {
     /// runs one itself. Set above `serve`'s scan interval so a running
     /// server always satisfies it.
     pub scan_floor: Duration,
+    /// The usage report collector, when it is switched on. A tool that
+    /// reads windows runs it first if the last read is older than
+    /// `collector_floor`, so the figures it returns are current.
+    pub collector: Option<CollectorSettings>,
+    pub collector_floor: Duration,
 }
 
 /// The local database and spool, as a budget data source.
@@ -95,6 +108,32 @@ impl LocalSource {
             .await
             .ok()
             .flatten()
+    }
+
+    /// Read the usage report now if the collector is on and its last
+    /// attempt is older than the floor. Takes a few seconds when it
+    /// runs. A failure is not reported here: it is in the collector's
+    /// status, which `report_reader` returns.
+    async fn collect_if_due(&self) {
+        let Some(collector) = &self.settings.collector else {
+            return;
+        };
+        if !is_collection_due(&collector.spool_dir, self.settings.collector_floor, Utc::now()) {
+            return;
+        }
+        // A read takes about 3 seconds. A tool call should not wait a
+        // full minute on one that hangs; the timer gives it the longer
+        // limit.
+        let mut collector = collector.clone();
+        collector.timeout = collector.timeout.min(ON_DEMAND_READ_LIMIT);
+        let min_interval = self.settings.collector_floor;
+        let joined = tokio::task::spawn_blocking(move || {
+            run_collector(&collector, CollectorMode::Throttled { min_interval })
+        })
+        .await;
+        if let Err(error) = joined {
+            warn!(%error, "budget connector: the usage report read did not complete");
+        }
     }
 
     async fn ingest_spool(&self) -> Freshness {
@@ -172,7 +211,10 @@ fn to_u64(value: i64) -> u64 {
 impl BudgetDataSource for LocalSource {
     async fn refresh(&self, scope: RefreshScope) -> Freshness {
         match scope {
-            RefreshScope::Windows => self.ingest_spool().await,
+            RefreshScope::Windows => {
+                self.collect_if_due().await;
+                self.ingest_spool().await
+            }
             RefreshScope::Usage => {
                 // One check per floor interval per process, so a burst
                 // of tool calls costs one decision.
@@ -193,33 +235,34 @@ impl BudgetDataSource for LocalSource {
         let mut newest: Vec<RateLimitReading> = latest_rate_limit_readings(&self.database)
             .await
             .map_err(SourceError::from_display)?;
-        // The state files hold every session's last report, including
-        // reports that changed nothing and so were never spooled. They
-        // are what makes the reading's age honest.
+        // The state files hold every session's last report and the
+        // collector's last read, including ones that changed nothing
+        // and so were never spooled. They carry the time each was last
+        // known current, which is what makes a reading's age honest.
         for reading in self
             .all_session_states()
             .iter()
             .flat_map(StatuslineSnapshot::to_readings)
         {
-            match newest
-                .iter_mut()
-                .find(|existing| existing.limit_window == reading.limit_window)
-            {
-                Some(existing) if existing.observed_at < reading.observed_at => *existing = reading,
+            match newest.iter_mut().find(|existing| existing.same_window(&reading)) {
+                Some(existing) if reading.is_more_current_than(existing) => *existing = reading,
                 Some(_) => {}
                 None => newest.push(reading),
             }
         }
-        newest.sort_by(|left, right| left.limit_window.cmp(&right.limit_window));
+        newest.sort_by(|left, right| {
+            (&left.limit_window, &left.scope).cmp(&(&right.limit_window, &right.scope))
+        });
         Ok(newest)
     }
 
     async fn window_history(
         &self,
         window: &str,
+        scope: Option<&str>,
         since: DateTime<Utc>,
     ) -> SourceResult<Vec<WindowPoint>> {
-        let points = rate_limit_history(&self.database, window, since)
+        let points = rate_limit_history(&self.database, window, scope, since)
             .await
             .map_err(SourceError::from_display)?;
         Ok(points
@@ -246,6 +289,7 @@ impl BudgetDataSource for LocalSource {
         let group_by = match grouping {
             UsageGrouping::None => UsageGroupBy::None,
             UsageGrouping::Project => UsageGroupBy::Project,
+            UsageGrouping::Session => UsageGroupBy::Session,
         };
         let rows = usage_cost_rows(&self.database, &filter, group_by)
             .await
@@ -265,11 +309,84 @@ impl BudgetDataSource for LocalSource {
                 cache_write_1h_tokens: to_u64(row.cache_write_1h_tokens),
                 cost_usd: row.cost_usd,
                 events_missing_pricing: to_u64(row.events_missing_pricing),
+                events_non_billable: to_u64(row.events_non_billable),
                 events_missing_captures: to_u64(row.events_missing_captures),
                 first_event_at: row.first_event_at,
                 last_event_at: row.last_event_at,
             })
             .collect())
+    }
+
+    fn report_reader(&self) -> Option<ReportReader> {
+        let spool_dir = self.settings.statusline_spool_dirs.first()?;
+        let status = read_collector_status(spool_dir);
+        let snapshot = read_collector_snapshot(spool_dir);
+        let enabled = self.settings.collector.is_some();
+        if !enabled && status.is_none() && snapshot.is_none() {
+            return Some(ReportReader::default());
+        }
+        Some(ReportReader {
+            enabled,
+            last_attempt_at: status.as_ref().map(|status| status.last_attempt_at),
+            last_success_at: status.as_ref().and_then(|status| status.last_success_at),
+            failed: status
+                .as_ref()
+                .is_some_and(|status| status.outcome == CollectorOutcome::Failed),
+            suspended: status
+                .as_ref()
+                .is_some_and(|status| status.outcome == CollectorOutcome::Suspended),
+            reason: status.as_ref().and_then(|status| status.reason.clone()),
+            windows_listed: status
+                .as_ref()
+                .map(|status| {
+                    status
+                        .windows_listed
+                        .iter()
+                        .map(|key| (key.window.clone(), key.scope.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            rows_skipped: status
+                .as_ref()
+                .map(|status| status.rows_skipped.clone())
+                .unwrap_or_default(),
+            extra_usage_enabled: snapshot.as_ref().and_then(|snapshot| snapshot.extra_usage_enabled),
+            cc_version: status.and_then(|status| status.cc_version),
+        })
+    }
+
+    async fn session_projects(&self, query: &UsageQuery) -> SourceResult<Vec<SessionProject>> {
+        let filter = UsageFilter {
+            from: query.from,
+            to: query.to,
+            session_id: query.session_id.clone(),
+            project_id: query.project_id.clone(),
+        };
+        let rows = session_project_rows(&self.database, &filter)
+            .await
+            .map_err(SourceError::from_display)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| SessionProject {
+                session_id: row.session_id,
+                project_id: row.project_id,
+                events: to_u64(row.events),
+            })
+            .collect())
+    }
+
+    async fn latest_request(&self, session_id: &str) -> SourceResult<Option<LatestRequest>> {
+        let row = session_latest_request(&self.database, session_id)
+            .await
+            .map_err(SourceError::from_display)?;
+        Ok(row.map(|row| LatestRequest {
+            at: row.occurred_at,
+            model: row.model,
+            context_tokens: to_u64(row.context_tokens),
+            output_tokens: to_u64(row.output_tokens),
+            cost_usd: row.cost_usd,
+            is_priced: row.is_priced,
+        }))
     }
 
     async fn infer_session(&self, project_dir: &str) -> SourceResult<Option<InferredSession>> {

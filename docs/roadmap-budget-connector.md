@@ -159,13 +159,48 @@ Added 2026-12-05 after the maintainer asked whether this work will serve coordin
 
 **Decision (signed off 2026-12-05, "agreed on the scope change"):** the connector's tools are defined against a data-source interface, not against SQLite. Phase 2 ships one implementation, the local database. The service's `/api/v2` becomes a second implementation when it exists, with no change to tool names, arguments, or response shapes. Responses that name a model also carry its Steward tier when tier rows are available, and `budget_status` states which regime applies (subscription window or metered spend) so an agent's reasoning follows the policy in 1.5 without knowing where the numbers came from.
 
+### D13. A reading is dated by when its values were last known current
+
+Added 2026-12-07 after the connector's first real use showed a days-old percentage reported as current (10.1).
+
+A status line redraws on timers and repeats whatever its session last heard from Anthropic. The time a snapshot was written therefore says nothing about how current its values are, and until v0.1.30 that time was the only one stored.
+
+**Decision (signed off 2026-12-07, "Step 0 (date a reading by when its values last changed) is agreed"):** every reading carries `fresh_at`, the moment its values were last known to be current, beside `observed_at`, the moment it was written. Age, staleness, burn rate and projection all count from `fresh_at`.
+
+- A status line snapshot is current only when its session shows API activity since the snapshot before it: a window is new or reads differently, or the session's API time or cost rose. A redraw with nothing moved keeps the earlier `fresh_at`. So does a window dropping out of the status line (Claude Code drops one when its reset time passes) and a counter going down (a resumed session starting over).
+- The first snapshot ever seen from a session has nothing to compare against, so its age is unknown (`fresh_at` is NULL). That is the case of a session already running when the status line was installed.
+- A usage report (D14) is read from Anthropic on request, so it is current when it is read.
+- Unknown age is never treated as fresh. A reading of unknown age is reported with status `unverified`, never drives a hook notice, never enters burn-rate history, loses to any reading of known age for the same window, and sets the overall pressure only when no reading of known age exists at all.
+- Rows stored before v0.1.30 have no `fresh_at` and stay that way. Nothing is backfilled, because nothing in them says when their values were current.
+
+As built, two times are kept: `values_changed_at` (when a value last differed, the literal wording of the decision) and `fresh_at` (when the values were last confirmed). Age counts from `fresh_at`. The two are the same for a status line that only redraws. They differ for a usage report that returns the same figure twice: the second read confirms the figure, and calling it as old as its last change would report a correct, just-read 45 percent as stale. This is a reading of the decision, not its letter, and is listed in 10.6 for review.
+
+### D14. Usage report collector
+
+Added 2026-12-07. The maintainer's work happens in the VS Code extension, where the status line does not run, so D1's capture path sees almost none of it (10.1). The maintainer ruled out moving work to a terminal and specified this route instead, with its requirements.
+
+Claude Code prints the account's limits when run as `claude -p "/usage"` with stream-JSON output. The call makes no model request (10.2).
+
+**Decision (route and requirements specified by the maintainer 2026-12-07):**
+
+- A collector command, `tokenscale collect`, runs that call, parses `usage_report`, and records a reading with its source named (`usage_report`) and its age per D13.
+- Triggers: a timer that reads about every 10 minutes and only while Claude Code has been in use on the machine recently, and a throttled background start from the existing hooks. A hook never waits on a read.
+- Mapping: `weekly_all` is the seven-day window, `session` the five-hour window, `weekly_scoped` a new per-model weekly window (`seven_day_model`, with the model's display name as its scope).
+- Pressure follows the row Claude Code marks `is_active`, or the highest percent when none is marked.
+- The format is treated as unstable: tolerant parsing, the raw report kept, the Claude Code version stored with each reading, and a clear status and reason when a read fails. No silent fallback to stale values.
+- Every run checks that the call used zero tokens and reports it if that changes.
+- Unchanged constraints: no Keychain token and no undocumented account endpoint; hooks and the status line do not open the database; percentages only by default, and the extra-usage credit figure is not surfaced as money.
+
+How each point was built, what was measured, and the choices this left open are in section 10 (10.6 lists the choices).
+
 ## 4. Phasing
 
 | Phase | Content | Release shape |
 |---|---|---|
 | 1 | D1, D2, D3: capture, storage, parser columns | One release, schema-touching, real-database smoke gate. Ships first to start the data clock. |
 | 2 | D4, D5 (four tools), D6, D7 | One release; setup documented for `settings.json` |
-| 3 | D8 calibration; cost-denominated `budget_status` | After three weeks of snapshots |
+| 2.5 | D13 freshness, D14 usage report collector, and the first-use requests in 10.3 | One release (v0.1.30), schema-touching, real-database smoke gate |
+| 3 | D8 calibration; cost-denominated `budget_status` | After three weeks of readings of known age, which begin with v0.1.30 |
 | 4 | D9 backtest, then `estimate_task` | After the backtest result is recorded here |
 
 ## 5. To verify before or during build
@@ -180,7 +215,7 @@ Added 2026-12-05 after the maintainer asked whether this work will serve coordin
 ## 6. Out of scope
 
 - Changing the session model, or any automatic routing.
-- Calling the undocumented usage endpoint.
+- Calling the undocumented usage endpoint. D14 reads the same figures through the documented `claude` command line, under the user's own login, and touches no token.
 - Environmental impact in connector responses (the data is there; add on request).
 - Any dashboard work.
 - Tier-aware pricing (Issue #11) and log rotation (Issue #9), which stay in the deferred queue.
@@ -190,6 +225,8 @@ Added 2026-12-05 after the maintainer asked whether this work will serve coordin
 - D1, D2, D3: signed off 2026-12-05 as recommended. Built as v0.1.27.
 - D4 through D11: signed off 2026-12-05 as recommended.
 - D12: added and signed off 2026-12-05.
+- D13: signed off 2026-12-07. Built as v0.1.30.
+- D14: route and requirements given by the maintainer 2026-12-07, with the instruction to build. Built as v0.1.30. The choices made inside that brief without separate sign-off are listed in 10.6 and await review.
 
 ## 8. Phase 1 build findings (v0.1.27)
 
@@ -312,3 +349,126 @@ The production database and `~/.claude/settings.json` were not touched. Subagent
 - `rate_limits` on both machines, `/clear` and resume behavior, and whether fast-mode traffic moves the windows: still open; they need the status line configured and real snapshots.
 - Whether `session_id` changes on `/clear`, resume, or compaction: not documented. The hook does not depend on the answer: it announces whatever id each `SessionStart` carries.
 - Metered-spend exception declaration: open.
+
+
+## 10. Phase 2.5 build findings (v0.1.30)
+
+One migration, `20261207000001_reading_sources`. New subcommands `tokenscale collect` and `tokenscale budget`; new config section `[collector]`.
+
+Forward-only: the migration adds five columns to `rate_limit_snapshots`, replaces that table's unique index with one that includes the scope, adds the table `usage_report_captures` and one index on `events`. It rewrites no existing value and has no down migration. Stated here, in the migration header, and in the CHANGELOG.
+
+### 10.1 What the first real use showed
+
+A long-running coordination session used the connector for a day and reported back. Checked against the database:
+
+- `budget_status` reported the seven-day window at 18 percent with a recent timestamp. The figure was about two days old. Only three sessions had ever written a status line snapshot, all three were idle terminal sessions that had been open since before the status line was configured, and each kept redrawing what it had last heard.
+- The burn rate it reported, 0.75 percent per hour, was not a rate. The three sessions said 9, 9 and 18 at the same instant, and the difference between sessions was read as movement over time.
+- Nearly all of the account's work, 88 percent of assistant lines by entrypoint (8.2), runs in the VS Code extension, which has no status line. No amount of waiting would have produced live readings from D1 alone.
+- The account's binding limit was not one the status line reports at all: a per-model weekly limit, at 60 percent when the all-models figure was 43.
+
+D13 is the answer to the first two, D14 to the last two. An earlier note in this project said calibration (D8) could begin around 2026-12-26. That was wrong: no reading of known age existed before v0.1.30, so the three weeks start when the collector is switched on.
+
+### 10.2 The usage report call, measured (Claude Code 2.1.337, 2026-12-07)
+
+The call:
+
+```
+claude -p "/usage" --max-turns 1 --output-format stream-json --verbose \
+  --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
+  --no-session-persistence --settings '{"disableAllHooks":true}'
+```
+
+It prints an `assistant` line whose `usage_report.rate_limits.limits` lists each limit (`kind`, `percent`, `resets_at`, `scope`, `severity`, `is_active`) and whose `extra_usage` block says whether extra usage is on. A `result` line gives the turn count, token counts and cost of the call, and the `system` line gives the Claude Code version.
+
+| Question | Measured |
+|---|---|
+| Does it cost anything | Zero turns, zero tokens in every class and cost 0, in every run made so far. The collector checks this on each run. |
+| How long | 2.9 to 3.3 seconds wall, about 3 seconds of CPU. Almost all of it is the `claude` program starting. |
+| Does it fire the user's hooks | Without the last two flags, yes: `SessionStart` hooks ran, `tokenscale hook` among them, and a transcript was written. With `--settings '{"disableAllHooks":true}'` and `--no-session-persistence`, no hook ran and no transcript was written. Claude Code still creates an empty project folder for the working directory, holding only an empty `memory` folder. |
+| Same from a service manager | Yes, run as a launchd job: same output, login state intact, no API key involved. Two differences from a shell: the job's `PATH` is `/usr/bin:/bin:/usr/sbin:/sbin`, which does not contain `claude`, and its working directory is `/`. The collector therefore resolves an absolute path (`[collector] claude_path`, else `PATH`, else `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`, `/usr/local/bin`) and sets its own working directory. |
+| Why no `session` row | The report listed `weekly_all` and `weekly_scoped` only, including while a session on the account was making requests at that moment. So the row is not absent merely because no five-hour window was open. Either no five-hour limit applies to this account at present or the report leaves it out, and nothing in the report distinguishes the two. The connector says exactly that: the five-hour window is returned with status `not_reported` and that reason, not dropped and not carried forward from an old status line reading. |
+
+Three guards keep the collector from feeding on itself or polluting the counts. The two flags above stop hooks and transcripts at the source. The collector also sets `TOKENSCALE_USAGE_PROBE=1` in the call's environment, and `tokenscale hook` and `tokenscale statusline` do nothing when they see it, so a future Claude Code that ignored the flag still could not recurse through tokenscale. And every read is throttled and holds a lock file, so two triggers at once produce one read. The call runs in its own empty directory under the spool, so nothing it might write lands in a real project. If a read ever reports a turn or a token, the collector records the figures, marks itself `suspended`, and reads nothing more until someone runs `tokenscale collect --force`; `budget_status` reports the suspension and its reason.
+
+### 10.3 What was built for the first-use requests
+
+| Request | As built | Data |
+|---|---|---|
+| Never drop a window silently | `budget_status` always returns the five-hour and seven-day windows. Each window has a `status`: `ok`, `stale` (known age over 15 minutes), `unverified` (age unknown), `reset_since_observation`, `not_reported` (the newest usage report does not list it) or `no_reading`, with a `status_reason` in words when it is not `ok`. | New columns |
+| Limits not covered | Per-model weekly limits arrive through D14 as `seven_day_model` with a `scope`. `extra_usage` reports only whether it is switched on. A note says other caps may exist that no source shows. Unknown `rate_limits` blocks from the status line are kept under their own names instead of being discarded. | New columns |
+| Clearer projections | Each window gives the projection on both bases (`projected_pct_at_reset_recent_burn`, `projected_pct_at_reset_window_average`), the rate that would land at 90 percent at reset (`sustainable_burn_pct_per_hour`), and which basis its pressure rests on (`pressure_basis`). `pressure_driver` names the window that sets the overall pressure and why. | None |
+| Usage by session over hours | `usage_summary` takes `group_by: "session"` and `hours` or `since`. Session rows carry the project, up to three other projects touched and a count of the rest, models, subagent share, and first and last event times. | Already ingested; one new index |
+| Recent-period session cost | `session_cost` takes `hours` or `since`, and reports request counts, mean cost per request for the main thread, and the context size and cost of the latest main-thread request. | Already ingested |
+| Family names in `models` | `model_rates` accepts alias names in `models` without error. | None |
+| `<synthetic>` | Entries Claude Code writes with a placeholder model are counted apart and reported as non-billable, not as missing a price. | None |
+| A command-line equivalent | `tokenscale budget status`, `session-cost`, `usage-summary` and `model-rates` print the same JSON as the tools. The hook's session-id line names the fallback. | None |
+| Where guidance lives | Durable guidance moved into the MCP server's `instructions` (2,190 characters, under the 4,096 Claude Code keeps), since tool descriptions are deferred and only names and instructions load at session start. | None |
+
+Declined or deferred, with reasons: a series for the current window and cost per percent wait for readings of known age (phase 3). Cost per user prompt is not offered because prompts are not ingested; cost per model request is. `outputSchema` and `structuredContent` are not adopted: Claude Code's documentation does not say how it presents them, and sending both would put two copies of each answer in context (9.1). The hook cannot tell whether the tools are loaded in its session (its input lists no MCP servers), so it states the command-line fallback unconditionally, once per session.
+
+### 10.4 Release-gate smoke (copy of the production database, 2.4 GB, 135,085 events)
+
+| Check | Result |
+|---|---|
+| Migration | applied in 0.2 seconds; `quick_check` ok |
+| v0.1.29 binary against the migrated copy | refuses, exit code 3 |
+| `tokenscale collect` against the real `claude` | 3.0 seconds; two limits read (seven-day 45 percent, seven-day Fable 63 percent, marked active); zero turns and tokens; no transcript, no hook fired |
+| Same, from a launchd job | found `claude` at `~/.local/bin/claude` with the service manager's bare `PATH`; same result |
+| Hook with the collector on | returns in 6.1 ms median, 7.9 ms worst of 100; when a read is due the hook still returns at once and the detached read lands about 3 seconds later |
+| Timer inside `serve` | first tick skipped as "read recently"; a later tick read |
+| A budget tool when the last read is over the floor | reads first: 3.3 seconds, and the Fable figure moved 63 to 64 between two reads nine minutes apart |
+| A read that fails (bad `claude_path`) | `collect` exits 1; `budget_status` shows `usage_report.status: failed` with the reason and a note giving the time of the last good read; window ages keep counting from that read |
+| Spool ingest | version 1 lines from v0.1.29 and version 2 lines both ingest. v0.1.29 skips version 2 lines without error (read from its code, and its service ran beside the smoke), and a spool file is re-read whole the next time it grows |
+| The old 18 percent reading | superseded: the newer usage report lists the seven-day window, and the five-hour window is `not_reported` |
+| `budget status`, `session-cost`, `usage-summary` by session over 24 hours | 15, 16 and 47 ms median |
+| `usage-summary` over 30 days, `model-rates` | 213 and 214 ms median |
+| MCP over stdio, handshake era | instructions 2,190 characters; tool descriptions 234 to 768; answers 1,500 to 3,200 characters, and about 6,000 for a 24-hour summary by session with ten rows |
+| Workspace tests | 364 pass; clippy warning count unchanged at 29 |
+
+The production database was not touched. The collector smoke did write to the production spool directory, which is where a collector writes: a handful of version 2 spool lines and the collector's own state. v0.1.29 ignores those lines, and v0.1.30 will ingest them as the real readings they are.
+
+One design fault surfaced in the smoke and was fixed before release. The spool only received a line when a value changed, so the database could not tell a value that held still from a stretch in which nothing was read, and the burn calculation placed the last known value at the start of its lookback whatever its age. A rise during an unread weekend would have been charged to the last 24 hours. Now a source that keeps confirming an unchanged value writes one line every 30 minutes, and the burn rate's baseline is the last reading before the lookback at that reading's own time, so the rate after a gap is the average since the last reading and never more.
+
+### 10.5 Independent review before release
+
+The change set was read by a second reviewer that had the code and the intent but not the author's conclusions. It found defects the tests and the smoke had not, all fixed before release and each now covered by a test:
+
+- A window dropping out of the status line counted as activity, so an idle session's remaining figure was stamped current. This was the fault D13 exists to remove, surviving in one path.
+- A usage report with no readable limits was recorded as a good read listing nothing, which would have set every other reading aside and reported all windows as `not_reported`. It is now a failed read with its reason, and what was known before stands with its true age.
+- The rule that a usage report sets aside windows it does not list also applied to gateway spend limits, which a report never lists. It now applies to the subscription windows only.
+- A reading of unknown age could set the overall pressure and the recommendation.
+- A forced run that failed lifted a suspension. A suspension now ends only with a run that read the report and is known to have used no tokens, and the zero-token check is made even when the report cannot be read.
+- `claude_path = "~/..."` was not expanded, so the example in the starter config did not work.
+- A run read the collector's status before taking the lock and could overwrite a newer success with older figures. The status is now read under the lock.
+- A probe stopped at its deadline left any process it had started running. The probe now leads its own process group and the group is stopped.
+- A failing `claude` was retried at the full rate and could hold a tool call for the full timeout. Failures now double the interval between reads, up to 30 minutes, and a read started by a tool call is stopped after 15 seconds.
+- `since` accepted any past date; it is now held to the same 366 days as `days`.
+
+Not changed: two processes that both find the same abandoned lock file can both take it over. The window is the instant between one removing the file and creating its own, after a run has died, and the worst outcome is two reads instead of one.
+
+### 10.6 Choices made without sign-off, for review
+
+- **Two times, not one (D13).** `fresh_at` and `values_changed_at` are both kept and age counts from `fresh_at`, as explained under D13.
+- **The collector is off by default.** `[collector] enabled = false`. It starts another program on a timer under the operator's Claude Code login, and that should be chosen, not inherited from an upgrade. `tokenscale collect` works by hand either way.
+- **The timer lives inside `tokenscale serve`**, which is the launchd job on a Homebrew install, not in a second property list. "Recently active" is read from the scanner: the timer reads only when a transcript changed within `active_within_minutes` (30). For a machine that does not run `serve`, `tokenscale collect --min-interval N` is safe to call from any external timer.
+- **A tool reads on demand.** When a tool that reports windows is called and the last read is older than `refresh_floor_seconds` (120), it reads first. That call takes about 3 seconds longer and returns current figures. With the timer and the hook also running, most calls find a recent read and wait for nothing.
+- **Self-suspension** when a read uses a turn or a token, until a forced run reads cleanly.
+- **A report with no readable limits is a failed read**, not a statement that no limit applies.
+- **Backoff and a shorter limit for tool-started reads** (10.5): doubling up to 30 minutes after failures; 15 seconds for a read a tool call waits on, against `timeout_seconds` (60) for the timer.
+- **Pressure when no row is marked active.** The decision says "the highest percent". As built, the fallback is the highest pressure level, then the highest percent among those. The two differ when a window at a lower percent is closer to running out (a window at 70 percent with six hours left is in less trouble than one at 60 percent two days into its week). When Claude Code marks a row, that row decides, as specified.
+- **A newer usage report supersedes older readings of windows it does not list.** Otherwise a days-old status line figure for the five-hour window would sit beside current weekly figures. This holds for the five-hour, seven-day and per-model windows only.
+- **A reading of unknown age does not set the overall pressure** while any reading of known age exists. Alone, it still does, flagged as unverified: a possibly old 95 percent is better acted on than ignored.
+- **Names and rounding.** The per-model window is `seven_day_model` with `scope` set to the model's display name; window identity is the pair. Reset times from the usage report are rounded to the minute, because the report's sub-second part differs from read to read and would make each read look like a new window.
+- **Raw report kept in two places.** Each spooled report is stored in `usage_report_captures` with host and Claude Code version, and the last raw output of the call is kept beside the collector's status. The raw report contains the extra-usage credit figure; no tool reads or returns it.
+- **A confirmation line every 30 minutes** for an unchanged value that is still being read, and the burn baseline rule that goes with it (10.4).
+- **One new index**, `events (session_id, occurred_at)`, for the session queries.
+- **Spool format version 2.** v0.1.30 reads both versions. v0.1.29 and older skip version 2 lines.
+
+### 10.7 Not verified, and open
+
+- Whether the report ever lists a `session` row on this plan. The mapping to the five-hour window is built and unit-tested against a constructed report, not against a real one.
+- Whether the `/usage` output keeps its shape across Claude Code versions. The parser reads by path and tolerates missing fields; an unrecognised `kind` is counted in `rows_skipped` and reported, not guessed at.
+- The collector on Linux and Windows. The code has no macOS-only path, but only macOS was exercised.
+- The timer over a long run. One tick was observed reading; a day of ticks was not.
+- Section 5 items still open: whether fast-mode traffic moves the windows, and how a metered-spend exception is declared.
+

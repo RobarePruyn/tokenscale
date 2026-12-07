@@ -1,11 +1,14 @@
-//! `rate_limit_snapshots` accessors (v0.1.27).
+//! `rate_limit_snapshots` accessors (v0.1.27; sources and freshness
+//! since v0.1.30).
 //!
-//! Rows arrive from the status line spool (see
-//! `tokenscale-ingest-cc::statusline`). The unique index on
-//! `(session_id, limit_window, observed_at)` makes `INSERT OR IGNORE`
-//! the dedupe, so re-reading a spool file is harmless.
+//! Rows arrive from the status line spool and from the usage report
+//! collector (see `tokenscale-ingest-cc::statusline` and `::collector`).
+//! The unique index on `(session_id, limit_window, scope, observed_at)`
+//! makes `INSERT OR IGNORE` the dedupe, so re-reading a spool file is
+//! harmless.
 
 use chrono::{DateTime, Utc};
+use sqlx::sqlite::SqliteRow;
 use sqlx::Row;
 use tokenscale_core::RateLimitReading;
 
@@ -15,11 +18,19 @@ use crate::Database;
 const INSERT_SQL: &str = "
     INSERT OR IGNORE INTO rate_limit_snapshots (
         observed_at, host, session_id, limit_window, used_pct, resets_at,
+        source, fresh_at, scope, is_active, severity,
         model, cc_version, project_dir, fast_mode, effort,
         reported_session_cost_usd, session_duration_ms, session_api_duration_ms,
         spend_used_usd, spend_limit_usd, spend_period
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ";
+
+const READING_COLUMNS: &str = "
+    s.observed_at, s.host, s.session_id, s.limit_window, s.used_pct, s.resets_at,
+    s.source, s.fresh_at, s.scope, s.is_active, s.severity,
+    s.model, s.cc_version, s.project_dir, s.fast_mode, s.effort,
+    s.reported_session_cost_usd, s.session_duration_ms, s.session_api_duration_ms,
+    s.spend_used_usd, s.spend_limit_usd, s.spend_period";
 
 /// Insert readings idempotently in one transaction. Returns how many
 /// rows landed; the rest were already present.
@@ -40,6 +51,11 @@ pub async fn insert_rate_limit_readings(
             .bind(&reading.limit_window)
             .bind(reading.used_pct)
             .bind(reading.resets_at)
+            .bind(&reading.source)
+            .bind(reading.fresh_at)
+            .bind(reading.scope.as_deref())
+            .bind(reading.is_active)
+            .bind(reading.severity.as_deref())
             .bind(reading.model.as_deref())
             .bind(reading.cc_version.as_deref())
             .bind(reading.project_dir.as_deref())
@@ -61,6 +77,28 @@ pub async fn insert_rate_limit_readings(
     Ok(inserted)
 }
 
+/// Keep one usage report as Claude Code printed it. Returns whether the
+/// row was new.
+pub async fn insert_usage_report_capture(
+    database: &Database,
+    observed_at: DateTime<Utc>,
+    host: &str,
+    cc_version: Option<&str>,
+    report_json: &str,
+) -> Result<bool> {
+    let result = sqlx::query(
+        "INSERT OR IGNORE INTO usage_report_captures (observed_at, host, cc_version, report_json)
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(observed_at)
+    .bind(host)
+    .bind(cc_version)
+    .bind(report_json)
+    .execute(database.pool())
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// Total snapshot rows. For smoke tests and scan summaries.
 pub async fn count_rate_limit_snapshots(database: &Database) -> Result<i64> {
     let row: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM rate_limit_snapshots")
@@ -69,50 +107,57 @@ pub async fn count_rate_limit_snapshots(database: &Database) -> Result<i64> {
     Ok(row.0)
 }
 
-/// The most recent reading for each window, across every session and
-/// host. Utilization is account-wide, so the newest observation of a
-/// window is the best current estimate whichever session made it.
+fn reading_from_row(row: &SqliteRow) -> Result<RateLimitReading> {
+    Ok(RateLimitReading {
+        observed_at: row.try_get::<DateTime<Utc>, _>("observed_at")?,
+        host: row.try_get("host")?,
+        session_id: row.try_get("session_id")?,
+        limit_window: row.try_get("limit_window")?,
+        used_pct: row.try_get("used_pct")?,
+        resets_at: row.try_get::<Option<DateTime<Utc>>, _>("resets_at")?,
+        source: row.try_get("source")?,
+        fresh_at: row.try_get::<Option<DateTime<Utc>>, _>("fresh_at")?,
+        scope: row.try_get("scope")?,
+        is_active: row.try_get("is_active")?,
+        severity: row.try_get("severity")?,
+        model: row.try_get("model")?,
+        cc_version: row.try_get("cc_version")?,
+        project_dir: row.try_get("project_dir")?,
+        fast_mode: row.try_get("fast_mode")?,
+        effort: row.try_get("effort")?,
+        reported_session_cost_usd: row.try_get("reported_session_cost_usd")?,
+        session_duration_ms: row.try_get("session_duration_ms")?,
+        session_api_duration_ms: row.try_get("session_api_duration_ms")?,
+        spend_used_usd: row.try_get("spend_used_usd")?,
+        spend_limit_usd: row.try_get("spend_limit_usd")?,
+        spend_period: row.try_get("spend_period")?,
+    })
+}
+
+/// The most current reading of each window (a window is a name plus a
+/// scope), across every session, host, and source. Utilization is
+/// account-wide, so the reading last known to be current is the best
+/// estimate whoever made it. A reading whose age is known beats one
+/// whose age is not (D13).
 pub async fn latest_rate_limit_readings(database: &Database) -> Result<Vec<RateLimitReading>> {
-    let rows = sqlx::query(
-        "SELECT s.observed_at, s.host, s.session_id, s.limit_window, s.used_pct, s.resets_at,
-                s.model, s.cc_version, s.project_dir, s.fast_mode, s.effort,
-                s.reported_session_cost_usd, s.session_duration_ms, s.session_api_duration_ms,
-                s.spend_used_usd, s.spend_limit_usd, s.spend_period
+    let rows = sqlx::query(&format!(
+        "SELECT {READING_COLUMNS}
            FROM rate_limit_snapshots s
           WHERE s.id = (
                 SELECT newest.id
                   FROM rate_limit_snapshots newest
                  WHERE newest.limit_window = s.limit_window
-                 ORDER BY newest.observed_at DESC, newest.id DESC
+                   AND COALESCE(newest.scope, '') = COALESCE(s.scope, '')
+                 ORDER BY (newest.fresh_at IS NULL) ASC,
+                          COALESCE(newest.fresh_at, newest.observed_at) DESC,
+                          newest.id DESC
                  LIMIT 1)
-          ORDER BY s.limit_window",
-    )
+          ORDER BY s.limit_window, s.scope"
+    ))
     .fetch_all(database.pool())
     .await?;
 
-    rows.iter()
-        .map(|row| {
-            Ok(RateLimitReading {
-                observed_at: row.try_get::<DateTime<Utc>, _>("observed_at")?,
-                host: row.try_get("host")?,
-                session_id: row.try_get("session_id")?,
-                limit_window: row.try_get("limit_window")?,
-                used_pct: row.try_get("used_pct")?,
-                resets_at: row.try_get::<Option<DateTime<Utc>>, _>("resets_at")?,
-                model: row.try_get("model")?,
-                cc_version: row.try_get("cc_version")?,
-                project_dir: row.try_get("project_dir")?,
-                fast_mode: row.try_get("fast_mode")?,
-                effort: row.try_get("effort")?,
-                reported_session_cost_usd: row.try_get("reported_session_cost_usd")?,
-                session_duration_ms: row.try_get("session_duration_ms")?,
-                session_api_duration_ms: row.try_get("session_api_duration_ms")?,
-                spend_used_usd: row.try_get("spend_used_usd")?,
-                spend_limit_usd: row.try_get("spend_limit_usd")?,
-                spend_period: row.try_get("spend_period")?,
-            })
-        })
-        .collect()
+    rows.iter().map(reading_from_row).collect()
 }
 
 #[cfg(test)]
@@ -129,6 +174,11 @@ mod tests {
             limit_window: window.to_owned(),
             used_pct,
             resets_at: Some(Utc.with_ymd_and_hms(2026, 12, 5, 17, 0, 0).unwrap()),
+            source: tokenscale_core::rate_limit::SOURCE_STATUSLINE.to_owned(),
+            fresh_at: Some(Utc.with_ymd_and_hms(2026, 12, 5, 12, minute, 0).unwrap()),
+            scope: None,
+            is_active: None,
+            severity: None,
             model: Some("claude-fable-5-2".to_owned()),
             cc_version: Some("2.1.300".to_owned()),
             project_dir: Some("/Users/r/Dev/tokenscale".to_owned()),
@@ -172,5 +222,55 @@ mod tests {
         assert!((latest[0].used_pct - 14.5).abs() < f64::EPSILON);
         assert_eq!(latest[0], batch[1]);
         assert_eq!(latest[1].limit_window, WINDOW_SEVEN_DAY);
+    }
+
+    #[tokio::test]
+    async fn a_known_age_beats_a_newer_reading_of_unknown_age() {
+        let database = Database::open_in_memory_for_tests().await.unwrap();
+        let verified = reading(WINDOW_SEVEN_DAY, 1, 43.0, "s1");
+        let mut redrawn = reading(WINDOW_SEVEN_DAY, 30, 18.0, "idle");
+        redrawn.fresh_at = None;
+        insert_rate_limit_readings(&database, &[verified.clone(), redrawn])
+            .await
+            .unwrap();
+
+        let latest = latest_rate_limit_readings(&database).await.unwrap();
+        assert_eq!(latest, vec![verified]);
+    }
+
+    #[tokio::test]
+    async fn scoped_windows_are_separate_windows() {
+        use tokenscale_core::rate_limit::{SOURCE_USAGE_REPORT, WINDOW_SEVEN_DAY_MODEL};
+
+        let database = Database::open_in_memory_for_tests().await.unwrap();
+        let scoped = |scope: &str, used_pct: f64| {
+            let mut row = reading(WINDOW_SEVEN_DAY_MODEL, 0, used_pct, "usage-report");
+            row.source = SOURCE_USAGE_REPORT.to_owned();
+            row.scope = Some(scope.to_owned());
+            row.is_active = Some(scope == "Fable");
+            row.severity = Some("normal".to_owned());
+            row
+        };
+        let batch = vec![scoped("Fable", 60.0), scoped("Opus", 12.0)];
+        // Same session, window name and instant: only the scope differs.
+        assert_eq!(insert_rate_limit_readings(&database, &batch).await.unwrap(), 2);
+        assert_eq!(insert_rate_limit_readings(&database, &batch).await.unwrap(), 0);
+
+        let latest = latest_rate_limit_readings(&database).await.unwrap();
+        assert_eq!(latest, batch);
+    }
+
+    #[tokio::test]
+    async fn usage_report_capture_is_idempotent() {
+        let database = Database::open_in_memory_for_tests().await.unwrap();
+        let at = Utc.with_ymd_and_hms(2026, 12, 7, 12, 0, 0).unwrap();
+        let first = insert_usage_report_capture(&database, at, "studio", Some("2.1.337"), "{}")
+            .await
+            .unwrap();
+        let again = insert_usage_report_capture(&database, at, "studio", Some("2.1.337"), "{}")
+            .await
+            .unwrap();
+        assert!(first);
+        assert!(!again);
     }
 }

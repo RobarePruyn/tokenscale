@@ -18,6 +18,10 @@
 //!   Claude Code session (v0.1.28).
 //! - `tokenscale hook`            — budget connector: prompt hook that speaks
 //!   when a budget threshold is crossed (v0.1.28).
+//! - `tokenscale collect`:         budget connector: read Claude Code's usage
+//!   report once (v0.1.30).
+//! - `tokenscale budget ...`:      budget connector: the MCP tools from a
+//!   shell (v0.1.30).
 //! - `tokenscale factors update`  — Phase 3 — reserved no-op.
 //! - `tokenscale factors publish` — Phase 3 — reserved no-op.
 
@@ -28,11 +32,19 @@ use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokenscale_connector::tools::{
+    call_tool, ToolError, TOOL_BUDGET_STATUS, TOOL_MODEL_RATES, TOOL_SESSION_COST,
+    TOOL_USAGE_SUMMARY,
+};
 use tokenscale_connector::{
     run_hook, BudgetThresholds, HookSettings, LocalSource, LocalSourceSettings, McpServer,
     ToolContext,
 };
 use tokenscale_core::{EnvironmentalFactorsFile, PricingFile};
+use tokenscale_ingest_cc::collector::{
+    is_collection_due, run_collector, spawn_detached, CollectorMode, CollectorOutcome,
+    CollectorRun, CollectorSettings, PROBE_ENV,
+};
 use tokenscale_ingest_cc::statusline::{
     ingest_statusline_spool, record_snapshot, render_status_line, StatuslineSnapshot,
 };
@@ -163,6 +175,42 @@ enum TopLevelCommand {
         spool_dir: Option<PathBuf>,
     },
 
+    /// Budget connector: read Claude Code's usage report once and
+    /// record it. Runs `claude -p "/usage"` with hooks and session
+    /// persistence off; that call makes no model request. Writes to the
+    /// status line spool and never opens the database. `tokenscale
+    /// serve` and the hook run this on their own when
+    /// `[collector] enabled = true`; by hand it works either way.
+    /// Prints the collector's status as JSON. Exits 1 when the read
+    /// failed or the collector is suspended.
+    Collect {
+        /// Run now even if the collector suspended itself, and clear
+        /// the suspension if this read uses no tokens.
+        #[arg(long, conflicts_with = "min_interval")]
+        force: bool,
+
+        /// Skip the read when the last attempt is newer than this many
+        /// seconds.
+        #[arg(long)]
+        min_interval: Option<u64>,
+
+        /// Print nothing. For background use.
+        #[arg(long)]
+        quiet: bool,
+    },
+
+    /// Budget connector from a shell: the same four read-only tools
+    /// `tokenscale mcp` serves, printing the same JSON. The fallback
+    /// for a session that does not have the tools loaded.
+    Budget {
+        /// Print one compact line instead of indented JSON.
+        #[arg(long, global = true)]
+        json: bool,
+
+        #[command(subcommand)]
+        action: BudgetAction,
+    },
+
     /// One-time data backfills that a schema migration deliberately
     /// leaves to the operator.
     Backfill {
@@ -181,6 +229,51 @@ enum TopLevelCommand {
     Audit {
         #[command(subcommand)]
         action: AuditAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+#[command(rename_all = "kebab-case")]
+enum BudgetAction {
+    /// The budget_status tool: every limit, one pressure level, advice.
+    Status {
+        /// The Claude Code session asking. The hook prints it into
+        /// context at session start.
+        #[arg(long)]
+        session_id: Option<String>,
+    },
+    /// The session_cost tool: what one session has cost.
+    SessionCost {
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Only the last N hours.
+        #[arg(long, conflicts_with = "since")]
+        hours: Option<u64>,
+        /// Only since this RFC 3339 timestamp.
+        #[arg(long)]
+        since: Option<String>,
+    },
+    /// The usage_summary tool: cost over a period by model, project,
+    /// or session.
+    UsageSummary {
+        #[arg(long, conflicts_with_all = ["hours", "since"])]
+        days: Option<u64>,
+        #[arg(long, conflicts_with = "since")]
+        hours: Option<u64>,
+        #[arg(long)]
+        since: Option<String>,
+        /// model, project, or session.
+        #[arg(long)]
+        group_by: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        limit: Option<u64>,
+    },
+    /// The model_rates tool: alias prices and relative cost.
+    ModelRates {
+        /// Full model ids to include beside the aliases.
+        models: Vec<String>,
     },
 }
 
@@ -241,12 +334,31 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // The collector writes spool files only and may be started by the
+    // hook, so like the hook it runs before tracing and never opens the
+    // database.
+    if let TopLevelCommand::Collect {
+        force,
+        min_interval,
+        quiet,
+    } = &arguments.command
+    {
+        let ok = command_collect(arguments.config.as_deref(), *force, *min_interval, *quiet);
+        std::process::exit(i32::from(!ok));
+    }
+
     // The MCP server's stdout carries protocol messages only, so its
-    // logging goes to stderr.
+    // logging goes to stderr. The shell form of the same tools prints
+    // one JSON document and logs the same way.
     if matches!(arguments.command, TopLevelCommand::Mcp) {
         initialize_tracing_to_stderr();
         let config_path = resolve_config_path(arguments.config.as_deref())?;
         return command_mcp(&config_path).await;
+    }
+    if let TopLevelCommand::Budget { json, action } = &arguments.command {
+        initialize_tracing_to_stderr();
+        let config_path = resolve_config_path(arguments.config.as_deref())?;
+        return command_budget(&config_path, action, *json).await;
     }
 
     initialize_tracing();
@@ -271,6 +383,8 @@ async fn main() -> Result<()> {
         TopLevelCommand::Serve { bind } => command_serve(&config_path, bind).await,
         TopLevelCommand::Statusline { .. }
         | TopLevelCommand::Hook { .. }
+        | TopLevelCommand::Collect { .. }
+        | TopLevelCommand::Budget { .. }
         | TopLevelCommand::Mcp => unreachable!("handled before tracing setup"),
         TopLevelCommand::Backfill { action } => match action {
             BackfillAction::Captures => command_backfill_captures(&config_path).await,
@@ -498,10 +612,25 @@ async fn command_serve(config_path: &std::path::Path, bind_override: Option<Stri
         config.ingest.scan_interval_seconds,
     );
 
+    // The usage report collector's timer lives here: `serve` is the
+    // process a service manager (launchd, systemd) already keeps
+    // running, so the timer needs no second job.
+    let collector_handle = if config.collector.enabled {
+        Some(spawn_collector_loop(
+            database.clone(),
+            collector_settings(&config)?,
+            config.collector.interval_seconds,
+            config.collector.active_within_minutes,
+        ))
+    } else {
+        None
+    };
+
     info!(
         region = %inference_region,
         address = %bind_address,
         scan_interval_seconds = config.ingest.scan_interval_seconds,
+        usage_report_collector = config.collector.enabled,
         "starting tokenscale server"
     );
     // Dismissal state for in-app release notices lives alongside config.toml.
@@ -541,7 +670,95 @@ async fn command_serve(config_path: &std::path::Path, bind_override: Option<Stri
     if let Some(handle) = scan_handle {
         handle.abort();
     }
+    if let Some(handle) = collector_handle {
+        handle.abort();
+    }
     serve_result
+}
+
+/// First DNS label of this machine's name. macOS reports `name.local`
+/// on one network and a fully qualified name on another; the first
+/// label is the part that stays put, and it is what names the spool
+/// file.
+fn local_host_label() -> String {
+    whoami::fallible::hostname()
+        .ok()
+        .and_then(|name| name.split('.').next().map(str::to_lowercase))
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| "unknown-host".to_owned())
+}
+
+/// What the usage report collector needs, from the config.
+fn collector_settings(config: &Config) -> Result<CollectorSettings> {
+    Ok(CollectorSettings {
+        spool_dir: config::default_statusline_spool_dir()?,
+        claude_path: config
+            .collector
+            .claude_path
+            .clone()
+            .map(config::expand_tilde)
+            .transpose()?,
+        timeout: std::time::Duration::from_secs(config.collector.timeout_seconds.max(5)),
+        host: local_host_label(),
+    })
+}
+
+/// Read the usage report on a timer, but only while Claude Code is in
+/// use on this machine: when the newest transcript change the scanner
+/// has seen is older than `active_within_minutes`, the tick does
+/// nothing. A session that starts later is covered at once by the hook,
+/// which starts a read of its own.
+///
+/// A failed read is logged and recorded in the collector's status; the
+/// loop goes on.
+fn spawn_collector_loop(
+    database: Database,
+    settings: CollectorSettings,
+    interval_seconds: u64,
+    active_within_minutes: u64,
+) -> tokio::task::JoinHandle<()> {
+    let interval = std::time::Duration::from_secs(interval_seconds.max(60));
+    let active_within =
+        chrono::Duration::minutes(i64::try_from(active_within_minutes).unwrap_or(i64::MAX));
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let last_activity = tokenscale_store::most_recent_scan_at(&database, "claude_code")
+                .await
+                .ok()
+                .flatten();
+            let active = last_activity
+                .is_some_and(|last| chrono::Utc::now() - last <= active_within);
+            if !active {
+                tracing::debug!("usage report collector: no recent Claude Code activity, skipping");
+                continue;
+            }
+            let settings = settings.clone();
+            // Half the interval: a read the hook started a moment ago
+            // is recent enough.
+            let mode = CollectorMode::Throttled {
+                min_interval: interval / 2,
+            };
+            match tokio::task::spawn_blocking(move || run_collector(&settings, mode)).await {
+                Ok(CollectorRun::Ran(status)) if status.outcome == CollectorOutcome::Ok => {
+                    tracing::debug!(duration_ms = ?status.duration_ms, "usage report collector: read");
+                }
+                Ok(CollectorRun::Ran(status)) => {
+                    warn!(
+                        outcome = ?status.outcome,
+                        reason = status.reason.as_deref().unwrap_or(""),
+                        "usage report collector: read did not succeed"
+                    );
+                }
+                Ok(CollectorRun::Skipped(why)) => {
+                    tracing::debug!(why, "usage report collector: skipped");
+                }
+                Err(error) => warn!(%error, "usage report collector: task failed"),
+            }
+        }
+    })
 }
 
 /// Build the cwd resolver in the background and put it in force when it
@@ -705,6 +922,26 @@ mode = \"localhost\"
 # itself. Keep above [ingest].scan_interval_seconds so a running
 # `tokenscale serve` always satisfies it.
 # scan_floor_seconds = 120
+
+[collector]
+# Read Claude Code's own usage report in the background, so the budget
+# connector has current figures whichever app the work happens in (the
+# status line does not run in the VS Code extension), including per-model
+# weekly limits the status line never shows. It runs `claude -p \"/usage\"`
+# with hooks and session persistence off; that call makes no model request.
+# Off unless you switch it on. `tokenscale collect` reads once by hand.
+# enabled = false
+# Path to the claude executable. Unset searches PATH and the usual places.
+# claude_path = \"~/.local/bin/claude\"
+# Seconds between timer reads inside `tokenscale serve`, and how recently a
+# transcript must have changed for the timer to read at all.
+# interval_seconds = 600
+# active_within_minutes = 30
+# A hook starts a background read when the last one is this old (seconds).
+# hook_min_interval_seconds = 300
+# A budget tool reads first when the last read is this old (seconds).
+# refresh_floor_seconds = 120
+# timeout_seconds = 60
 "
     .to_owned()
 }
@@ -851,20 +1088,20 @@ async fn command_scan(config_path: &std::path::Path, mode: ScanMode) -> Result<(
 fn command_statusline(spool_dir_override: Option<&std::path::Path>) {
     use std::io::Read;
 
+    // Inside the collector's own probe: record nothing. The probe is
+    // not a session.
+    if std::env::var_os(PROBE_ENV).is_some() {
+        println!("tokenscale");
+        return;
+    }
+
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
         println!("tokenscale");
         return;
     }
 
-    // First DNS label only. macOS reports `name.local` on one network and
-    // a fully qualified name on another; the first label is the part
-    // that stays put, and it is what names the spool file.
-    let host = whoami::fallible::hostname()
-        .ok()
-        .and_then(|name| name.split('.').next().map(str::to_lowercase))
-        .filter(|label| !label.is_empty())
-        .unwrap_or_else(|| "unknown-host".to_owned());
+    let host = local_host_label();
 
     let Some(snapshot) =
         StatuslineSnapshot::from_claude_code_json(&input, &host, chrono::Utc::now())
@@ -913,6 +1150,14 @@ fn budget_thresholds(config: &Config) -> BudgetThresholds {
 fn command_hook(config_override: Option<&std::path::Path>, spool_dir_override: Option<&std::path::Path>) {
     use std::io::Read;
 
+    // Inside the collector's own probe: say nothing and start nothing.
+    // The probe runs with hooks disabled; this is the second guard, so
+    // that a Claude Code which ignored that could still not make the
+    // collector start itself.
+    if std::env::var_os(PROBE_ENV).is_some() {
+        return;
+    }
+
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
         return;
@@ -931,18 +1176,102 @@ fn command_hook(config_override: Option<&std::path::Path>, spool_dir_override: O
     if let Some(output) = run_hook(&input, &settings, chrono::Utc::now()) {
         println!("{output}");
     }
+    kick_collector(&config, config_override);
 }
 
-/// Implementation of `tokenscale mcp`.
-async fn command_mcp(config_path: &std::path::Path) -> Result<()> {
-    let config = Config::load_or_default(config_path)?;
+/// Start a usage report read in the background when one is due, and
+/// return at once. The hook never waits for it: the child is detached,
+/// holds none of the hook's pipes, and writes only spool files, so the
+/// rule that a hook does not open the database holds at one remove
+/// too. Whatever the read finds is there for the next prompt.
+fn kick_collector(config: &Config, config_override: Option<&std::path::Path>) {
+    if !config.collector.enabled {
+        return;
+    }
+    let Ok(spool_dir) = config::default_statusline_spool_dir() else {
+        return;
+    };
+    let min_interval = std::time::Duration::from_secs(config.collector.hook_min_interval_seconds);
+    if !is_collection_due(&spool_dir, min_interval, chrono::Utc::now()) {
+        return;
+    }
+    let Ok(program) = std::env::current_exe() else {
+        return;
+    };
+    let seconds = config.collector.hook_min_interval_seconds.to_string();
+    let mut arguments: Vec<&str> = Vec::new();
+    let config_path = config_override.and_then(std::path::Path::to_str);
+    if let Some(path) = config_path {
+        arguments.extend(["--config", path]);
+    }
+    arguments.extend(["collect", "--quiet", "--min-interval", seconds.as_str()]);
+    let _ = spawn_detached(&program, &arguments);
+}
+
+/// Implementation of `tokenscale collect`. Returns whether the read
+/// succeeded (or was skipped as not due).
+fn command_collect(
+    config_override: Option<&std::path::Path>,
+    force: bool,
+    min_interval: Option<u64>,
+    quiet: bool,
+) -> bool {
+    let config = match resolve_config_path(config_override).and_then(|path| Config::load_or_default(&path)) {
+        Ok(config) => config,
+        Err(error) => {
+            if !quiet {
+                eprintln!("tokenscale collect: {error:#}");
+            }
+            return false;
+        }
+    };
+    let settings = match collector_settings(&config) {
+        Ok(settings) => settings,
+        Err(error) => {
+            if !quiet {
+                eprintln!("tokenscale collect: {error:#}");
+            }
+            return false;
+        }
+    };
+    let mode = if force {
+        CollectorMode::Forced
+    } else {
+        CollectorMode::Throttled {
+            min_interval: std::time::Duration::from_secs(min_interval.unwrap_or(0)),
+        }
+    };
+    match run_collector(&settings, mode) {
+        CollectorRun::Ran(status) => {
+            if !quiet {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status).unwrap_or_else(|_| "{}".to_owned())
+                );
+            }
+            status.outcome == CollectorOutcome::Ok
+        }
+        CollectorRun::Skipped(why) => {
+            if !quiet {
+                println!("{}", serde_json::json!({ "skipped": why }));
+            }
+            // "Read recently" and "another read is in progress" are not
+            // failures. A suspension is.
+            !why.starts_with("suspended")
+        }
+    }
+}
+
+/// Open the database and build the local budget source, as both
+/// `tokenscale mcp` and `tokenscale budget` need it.
+async fn open_budget_source(config: &Config) -> Result<LocalSource> {
     let database_path = config.effective_database_path()?;
     let database = open_database_or_refuse(&database_path).await?;
 
     // Costs come from the `pricing` table, which `serve` fills at
     // startup. Someone who only scans never ran that, so the connector
     // syncs it too, under the same refusals `serve` applies.
-    let pricing = load_pricing(&config)?;
+    let pricing = load_pricing(config)?;
     if pricing.is_review_pending() || pricing.has_seed_markers() {
         anyhow::bail!(
             "pricing.toml is not production-verified (file_status = {:?}, or a row carries a \
@@ -962,7 +1291,7 @@ async fn command_mcp(config_path: &std::path::Path) -> Result<()> {
         .await
         .context("syncing pricing into the database")?;
 
-    let source = LocalSource::new(
+    Ok(LocalSource::new(
         database,
         pricing,
         LocalSourceSettings {
@@ -970,8 +1299,20 @@ async fn command_mcp(config_path: &std::path::Path) -> Result<()> {
             capture_raw_payloads: config.ingest.store_raw,
             statusline_spool_dirs: config.effective_statusline_spool_dirs()?,
             scan_floor: std::time::Duration::from_secs(config.budget.scan_floor_seconds),
+            collector: if config.collector.enabled {
+                Some(collector_settings(config)?)
+            } else {
+                None
+            },
+            collector_floor: std::time::Duration::from_secs(config.collector.refresh_floor_seconds),
         },
-    );
+    ))
+}
+
+/// Implementation of `tokenscale mcp`.
+async fn command_mcp(config_path: &std::path::Path) -> Result<()> {
+    let config = Config::load_or_default(config_path)?;
+    let source = open_budget_source(&config).await?;
     let context = ToolContext {
         project_dir: std::env::var("CLAUDE_PROJECT_DIR")
             .ok()
@@ -987,6 +1328,92 @@ async fn command_mcp(config_path: &std::path::Path) -> Result<()> {
         )
         .await
         .context("serving MCP over stdio")
+}
+
+/// Implementation of `tokenscale budget`: one tool call from a shell.
+/// Prints the tool's JSON on stdout. An argument the tool rejects is
+/// printed on stderr with exit code 2.
+async fn command_budget(config_path: &std::path::Path, action: &BudgetAction, compact: bool) -> Result<()> {
+    use serde_json::{json, Map, Value};
+
+    let config = Config::load_or_default(config_path)?;
+    let source = open_budget_source(&config).await?;
+    // Session inference needs the asking session's project directory:
+    // Claude Code sets it for commands a session runs, and a person at
+    // a prompt is usually standing in it.
+    let project_dir = std::env::var("CLAUDE_PROJECT_DIR")
+        .ok()
+        .filter(|dir| !dir.is_empty())
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|dir| dir.display().to_string())
+        });
+    let context = ToolContext {
+        project_dir,
+        thresholds: budget_thresholds(&config),
+        now: chrono::Utc::now(),
+    };
+
+    let mut arguments = Map::new();
+    let mut set = |key: &str, value: Option<Value>| {
+        if let Some(value) = value {
+            arguments.insert(key.to_owned(), value);
+        }
+    };
+    let tool = match action {
+        BudgetAction::Status { session_id } => {
+            set("session_id", session_id.clone().map(Value::from));
+            TOOL_BUDGET_STATUS
+        }
+        BudgetAction::SessionCost {
+            session_id,
+            hours,
+            since,
+        } => {
+            set("session_id", session_id.clone().map(Value::from));
+            set("hours", hours.map(Value::from));
+            set("since", since.clone().map(Value::from));
+            TOOL_SESSION_COST
+        }
+        BudgetAction::UsageSummary {
+            days,
+            hours,
+            since,
+            group_by,
+            project,
+            limit,
+        } => {
+            set("days", days.map(Value::from));
+            set("hours", hours.map(Value::from));
+            set("since", since.clone().map(Value::from));
+            set("group_by", group_by.clone().map(Value::from));
+            set("project", project.clone().map(Value::from));
+            set("limit", limit.map(Value::from));
+            TOOL_USAGE_SUMMARY
+        }
+        BudgetAction::ModelRates { models } => {
+            set("models", (!models.is_empty()).then(|| json!(models)));
+            TOOL_MODEL_RATES
+        }
+    };
+
+    match call_tool(&source, &context, tool, &Value::Object(arguments)).await {
+        Ok(result) => {
+            let text = if compact {
+                result.to_string()
+            } else {
+                serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string())
+            };
+            println!("{text}");
+            Ok(())
+        }
+        Err(error @ ToolError::InvalidArgument(_)) => {
+            eprintln!("tokenscale budget: {error}");
+            std::process::exit(2);
+        }
+        Err(error) => Err(anyhow::anyhow!(error.to_string())),
+    }
 }
 
 /// Implementation of `tokenscale backfill captures`.

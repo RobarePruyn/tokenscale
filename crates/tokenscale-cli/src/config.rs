@@ -48,6 +48,60 @@ pub struct Config {
     pub pricing: PricingConfig,
     pub factors: FactorsConfig,
     pub budget: BudgetConfig,
+    pub collector: CollectorConfig,
+}
+
+/// Usage report collector settings (v0.1.30). The collector runs
+/// `claude -p "/usage"` in the background to read the account's limits
+/// without a model request; see `docs/roadmap-budget-connector.md`
+/// (D14). Off unless switched on: it starts another program on a timer
+/// under the operator's Claude Code login, which should be a choice.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CollectorConfig {
+    /// Read the usage report on a timer (inside `tokenscale serve`),
+    /// when a hook fires, and when a budget tool is asked for windows.
+    /// `tokenscale collect` works by hand either way.
+    pub enabled: bool,
+
+    /// Path to the `claude` executable. Unset searches `PATH` and the
+    /// usual install places. A service manager's `PATH` usually lacks
+    /// it, so the search covers `~/.local/bin` and friends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_path: Option<PathBuf>,
+
+    /// Seconds between timer reads in `tokenscale serve`.
+    pub interval_seconds: u64,
+
+    /// The timer reads only when a Claude Code transcript on this
+    /// machine changed within this many minutes.
+    pub active_within_minutes: u64,
+
+    /// A hook starts a background read only when the last attempt is
+    /// at least this many seconds old.
+    pub hook_min_interval_seconds: u64,
+
+    /// A budget tool that reports windows reads first when the last
+    /// attempt is at least this many seconds old. The call then takes a
+    /// few seconds longer and returns current figures.
+    pub refresh_floor_seconds: u64,
+
+    /// Seconds one read may take before it is stopped.
+    pub timeout_seconds: u64,
+}
+
+impl Default for CollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            claude_path: None,
+            interval_seconds: 600,
+            active_within_minutes: 30,
+            hook_min_interval_seconds: 300,
+            refresh_floor_seconds: 120,
+            timeout_seconds: 60,
+        }
+    }
 }
 
 /// Budget connector settings (v0.1.28): the thresholds `tokenscale mcp`
@@ -364,7 +418,7 @@ fn default_claude_code_root() -> Result<PathBuf> {
 /// Paths without a leading `~` are returned unchanged. Non-UTF-8
 /// paths (rare; macOS / Windows can have them) are passed through —
 /// we can't tilde-expand without converting to a string.
-fn expand_tilde(path: PathBuf) -> Result<PathBuf> {
+pub(crate) fn expand_tilde(path: PathBuf) -> Result<PathBuf> {
     let Some(as_str) = path.to_str() else {
         return Ok(path);
     };
@@ -569,6 +623,22 @@ store_raw = false
         let config = Config::load_or_default(&path).unwrap();
         assert!(!config.ingest.store_raw);
     }
+    #[test]
+    fn collector_is_off_by_default_and_reads_its_section() {
+        let defaults = Config::default();
+        assert!(!defaults.collector.enabled);
+        assert_eq!(defaults.collector.interval_seconds, 600);
+        let parsed: Config = toml::from_str(
+            "[collector]\nenabled = true\nclaude_path = \"/opt/bin/claude\"\ninterval_seconds = 300\n",
+        )
+        .unwrap();
+        assert!(parsed.collector.enabled);
+        assert_eq!(parsed.collector.claude_path, Some(PathBuf::from("/opt/bin/claude")));
+        assert_eq!(parsed.collector.interval_seconds, 300);
+        assert_eq!(parsed.collector.active_within_minutes, 30);
+        assert!(toml::from_str::<Config>("[collector]\nevery = 1\n").is_err());
+    }
+
     #[test]
     fn budget_section_defaults_and_overrides() {
         let defaults = Config::default();
