@@ -309,6 +309,7 @@ impl BudgetDataSource for LocalSource {
                 cache_write_1h_tokens: to_u64(row.cache_write_1h_tokens),
                 cost_usd: row.cost_usd,
                 events_missing_pricing: to_u64(row.events_missing_pricing),
+                events_fast_premium_unsourced: to_u64(row.events_fast_premium_unsourced),
                 events_non_billable: to_u64(row.events_non_billable),
                 events_missing_captures: to_u64(row.events_missing_captures),
                 first_event_at: row.first_event_at,

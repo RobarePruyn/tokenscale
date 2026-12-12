@@ -45,8 +45,12 @@
 
 schema_version = 1
 file_status    = "production"
-file_version   = "1.6"
-file_published = "2026-12-05"
+file_version   = "1.7"
+file_published = "2026-12-12"
+# v1.7 (2026-12-12): price modifiers (D18), no base-rate changes. Fast
+# mode, US-only inference and the Haiku 5.5 long-prompt tier, each as
+# multipliers on the base rows, each with a dated source for valid_from.
+# See the modifiers section at the end of the file.
 # v1.6 (2026-12-05): citation text only, no rate changes. Research Sweep #4
 # (D-R9b) found the first-party launch post for Fable 5.2 and Mythos 5.2;
 # launch_date_source on both rows now cites it. The launch date is unchanged.
@@ -626,3 +630,163 @@ source_url                = "https://www-cdn.anthropic.com/90df03aed08b794ab03c5
 source_accessed_at        = "2026-08-02"
 launch_date_source        = "Claude 1 launched 2023-03-14 (Anthropic API early access); 1.3 shipped 2023-05-11 with 100K context; 1.0 / 1.1 / 1.2 are aliased to this row. Retired 2024-11-06."
 notes                     = "ESTIMATE (D8a): no primary rate card for Claude 1.x survives; the July 2023 Anthropic pricing PDF already lists only Instant, 2.0 and 2.1. Rates set equal to Claude 2.0 (the adjacent era's primary-sourced flagship rate) as a labeled estimate. Claude Code did not exist in this era, so the practical exposure is hypothetical API imports."
+
+# ============================================================================
+# [[providers.<provider>.modifiers]]   price modifiers (D18, v1.7)
+# ============================================================================
+# Each entry multiplies the base row of every listed model for events that
+# carry `dimension = value`, from `valid_from` on. An event's effective rate
+# is the base rate times the product of every matching modifier; the order
+# does not matter. Accepted pairs, and how an event matches them
+# (crates/tokenscale-store/src/cost_sql.rs):
+#
+#   speed         = "fast"       events.speed = 'fast'
+#   inference_geo = "us"         events.inference_geo = 'us'
+#   prompt_tier   = "over_100k"  input + cache read + cache writes > 100,000
+#   batch         = "batch"      events.service_tier = 'batch' (reserved:
+#                                no ingest path records batch today, so no
+#                                rows are written)
+#
+# `models` names canonical row keys, never aliases. `valid_from` needs a
+# dated statement, quoted in `valid_from_source`; never the day of entry.
+# A fast-mode event with no row for its model and date is priced at the
+# standard rate and counted as events_fast_premium_unsourced.
+#
+# Sources accessed 2026-12-12 unless noted:
+#   - pricing page: https://platform.claude.com/docs/en/about-claude/pricing
+#     ("Cache multipliers and data residency apply on top of fast pricing",
+#     so the fast multiplier applies to all four categories.)
+#   - release notes: https://platform.claude.com/docs/en/release-notes/overview
+#   - in-repo capture of the pricing page, 2026-05-18:
+#     .github/scripts/tests/fixtures/pricing-page-sample.md and
+#     docs/cost-methodology.md ("$30 / $150 for Opus, 6x standard")
+#
+# Not written, for want of a dated source:
+#   - Mythos 5.2 fast mode (16 / 80 on the pricing page): no release-note
+#     entry adds it. Events would count as unsourced.
+#   - Opus 4.6 fast mode before 2026-05-18: the 2026-02-07 release-note
+#     entry was read only in summary, not verbatim.
+#   - US-only inference before 2026-05-18: the 2026-02-05 release-note
+#     entry was read only in summary, not verbatim.
+#   - Claude Mythos Preview: gated research preview; the residency
+#     statement names "Claude 4.6 and later models" and does not say
+#     whether it covers the preview.
+#   - Batch: reserved, see above.
+# ----------------------------------------------------------------------------
+
+[[providers.anthropic.modifiers]]
+dimension          = "speed"
+value              = "fast"
+models             = ["claude-opus-4-7"]
+valid_from         = "2026-05-12"
+input_mult         = 6.0
+output_mult        = 6.0
+cache_read_mult    = 6.0
+cache_write_mult   = 6.0
+source_url         = "https://www.anthropic.com/news/claude-opus-4-8"
+source_accessed_at = "2026-12-12"
+valid_from_source  = "Release notes, 2026-05-12: \"Fast mode (research preview) now supports Claude Opus 4.7.\" Removed 2026-07-24 (release notes: requests with speed fast now return an error), so no later row is needed."
+notes              = "30 / 150 per MTok against 5 / 25 standard. In-repo pricing-page capture of 2026-05-18: \"premium pricing (6x standard rates)\", $30 / $150. Opus 4.8 launch post, 2026-05-28: fast mode for Opus 4.8 at $10 / $50 \"is now three times cheaper than it was for previous models\". Simon Willison, 2026-05-28: \"fast mode on 4.6/4.7 remains at $30/$150\". The rate between 2026-05-12 and the 2026-05-18 capture is taken as the captured one."
+
+[[providers.anthropic.modifiers]]
+dimension          = "speed"
+value              = "fast"
+models             = ["claude-opus-4-6"]
+valid_from         = "2026-05-18"
+input_mult         = 6.0
+output_mult        = 6.0
+cache_read_mult    = 6.0
+cache_write_mult   = 6.0
+source_url         = "https://www.anthropic.com/news/claude-opus-4-8"
+source_accessed_at = "2026-12-12"
+valid_from_source  = "In-repo pricing-page capture, 2026-05-18: \"Fast mode, in beta, provides significantly faster output for Claude Opus 4.6 and Claude Opus 4.7 at premium pricing (6x standard rates).\" The earliest date read verbatim; fast mode for Opus 4.6 is older."
+notes              = "30 / 150 per MTok against 5 / 25 standard; same sources as the Opus 4.7 row. Removed around 2026-06-29 per a release-note summary (not read verbatim); after removal Opus 4.6 fast requests fell back to standard speed, so no later row is needed."
+
+[[providers.anthropic.modifiers]]
+dimension          = "speed"
+value              = "fast"
+models             = ["claude-opus-4-8"]
+valid_from         = "2026-05-28"
+input_mult         = 2.0
+output_mult        = 2.0
+cache_read_mult    = 2.0
+cache_write_mult   = 2.0
+source_url         = "https://www.anthropic.com/news/claude-opus-4-8"
+source_accessed_at = "2026-12-12"
+valid_from_source  = "Opus 4.8 launch post, published 2026-05-28: \"Pricing for fast mode is $10 per million input tokens and $50 per million output tokens.\" Release notes, 2026-05-28: \"Fast mode for Claude Opus 4.8 is available as a research preview on the Claude API only.\" Removed 2026-11-30 (requests now return an error)."
+notes              = "10 / 50 per MTok against 5 / 25 standard."
+
+[[providers.anthropic.modifiers]]
+dimension          = "speed"
+value              = "fast"
+models             = ["claude-opus-5-5"]
+valid_from         = "2026-09-22"
+input_mult         = 2.0
+output_mult        = 2.0
+cache_read_mult    = 2.0
+cache_write_mult   = 2.0
+source_url         = "https://platform.claude.com/docs/en/about-claude/pricing"
+source_accessed_at = "2026-12-12"
+valid_from_source  = "Release notes, 2026-09-22: \"Fast mode (research preview) is available for Claude Opus 5.5 on the Claude API.\" Out of research preview 2026-10-15."
+notes              = "8 / 40 per MTok against 4 / 20 standard (pricing page). The release-note entry gives no price; the rate is the page's as accessed."
+
+[[providers.anthropic.modifiers]]
+dimension          = "speed"
+value              = "fast"
+models             = ["claude-opus-5"]
+valid_from         = "2026-10-15"
+input_mult         = 2.0
+output_mult        = 2.0
+cache_read_mult    = 2.0
+cache_write_mult   = 2.0
+source_url         = "https://platform.claude.com/docs/en/about-claude/pricing"
+source_accessed_at = "2026-12-12"
+valid_from_source  = "Release notes, 2026-10-15: \"Fast mode for Claude Opus 5 and Claude Opus 4.8 remains in research preview.\" The earliest dated statement found; no entry adding it was found."
+notes              = "10 / 50 per MTok against 5 / 25 standard (pricing page, research preview)."
+
+[[providers.anthropic.modifiers]]
+dimension          = "speed"
+value              = "fast"
+models             = ["claude-fable-5-2"]
+valid_from         = "2026-11-09"
+input_mult         = 2.0
+output_mult        = 2.0
+cache_read_mult    = 2.0
+cache_write_mult   = 2.0
+source_url         = "https://platform.claude.com/docs/en/release-notes/overview"
+source_accessed_at = "2026-12-12"
+valid_from_source  = "Release notes, 2026-11-09: \"We've launched fast mode for Claude Fable 5.2 in Messages API requests on the Claude API. Fast mode delivers up to 2.5x higher output tokens per second, at $16 USD per MTok of input and $80 USD per MTok of output.\""
+notes              = "16 / 80 per MTok against 8 / 40 standard."
+
+[[providers.anthropic.modifiers]]
+dimension          = "inference_geo"
+value              = "us"
+models             = [
+    "claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-7", "claude-opus-4-8",
+    "claude-fable-5", "claude-mythos-5", "claude-sonnet-5", "claude-opus-5",
+    "claude-fable-5-1", "claude-mythos-5-1", "claude-opus-5-5", "claude-sonnet-5-5",
+    "claude-haiku-5-5", "claude-fable-5-2", "claude-mythos-5-2",
+]
+valid_from         = "2026-05-18"
+input_mult         = 1.1
+output_mult        = 1.1
+cache_read_mult    = 1.1
+cache_write_mult   = 1.1
+source_url         = "https://platform.claude.com/docs/en/about-claude/pricing"
+source_accessed_at = "2026-12-12"
+valid_from_source  = "In-repo pricing-page capture, 2026-05-18: \"For Claude Opus 4.6, Claude Sonnet 4.6, and later models, specifying US-only inference through the inference_geo parameter incurs a 1.1x multiplier on all token pricing categories.\" The earliest date read verbatim. Models launched later are covered from launch by the same standing statement; the row date only bounds the three older ones."
+notes              = "Pricing page: \"including input tokens, output tokens, cache writes, and cache reads\"; on Haiku 5.5 it \"also applies to the higher prices for prompts over 100,000 tokens\" (the two modifiers multiply). Only the value \"us\" is priced; global, not_available, empty and absent get none."
+
+[[providers.anthropic.modifiers]]
+dimension          = "prompt_tier"
+value              = "over_100k"
+models             = ["claude-haiku-5-5"]
+valid_from         = "2026-10-07"
+input_mult         = 5.0
+output_mult        = 5.0
+cache_read_mult    = 5.0
+cache_write_mult   = 5.0
+source_url         = "https://platform.claude.com/docs/en/about-claude/pricing"
+source_accessed_at = "2026-12-12"
+valid_from_source  = "Haiku 5.5 launch post, 2026-10-07 (https://www.anthropic.com/news/claude-haiku-5-5): pricing column \"Haiku 5.5 prompts up to / over 100k\" with input $0.10 / $0.50, output $0.50 / $2.50, cache reads $0.01 / $0.05, cache writes $0.125 / $0.625."
+notes              = "0.50 / 2.50 per MTok, cache read 0.05, 5m cache write 0.625, against 0.10 / 0.50 / 0.01 / 0.125: 5x on every category. Pricing page: prompt length \"counts all of its input tokens, including cache reads and cache writes\"."

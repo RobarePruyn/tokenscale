@@ -110,6 +110,44 @@ pub struct ProviderPricing {
     /// resolve to a dated snapshot). Every resolution site maps through
     /// this before matching a row; `events.model` itself stays raw.
     pub aliases: BTreeMap<String, String>,
+    /// D18 (v0.1.32): price modifiers, one entry per model. The on-disk
+    /// form lists several models per entry; parse expands it so each
+    /// element here is one `pricing_modifiers` row.
+    pub modifiers: Vec<PriceModifier>,
+}
+
+/// The dimensions a price modifier can key on, and the one value each
+/// accepts. The SQL that matches events to modifiers
+/// (`tokenscale-store/src/cost_sql.rs`) knows exactly these pairs, so a
+/// row outside them would never match; parse refuses it instead.
+pub const MODIFIER_DIMENSIONS: &[(&str, &str)] = &[
+    ("speed", "fast"),
+    ("inference_geo", "us"),
+    ("prompt_tier", "over_100k"),
+    ("batch", "batch"),
+];
+
+/// D18: one set of multipliers on a model's base pricing row, for events
+/// that carry `dimension = value`, from `valid_from` on. An event's
+/// effective rate is the base rate times the product of every matching
+/// modifier.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PriceModifier {
+    pub model: String,
+    pub dimension: String,
+    pub value: String,
+    pub valid_from: String,
+    pub input_mult: f64,
+    pub output_mult: f64,
+    pub cache_read_mult: f64,
+    /// Applies to both cache-write classes.
+    pub cache_write_mult: f64,
+    pub source_url: String,
+    pub source_accessed_at: String,
+    /// The dated statement that backs `valid_from`. Required: the
+    /// v0.1.11 seed bug was an undated assumption.
+    pub valid_from_source: String,
+    pub notes: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -141,6 +179,120 @@ struct ProviderPricingToml {
     /// `[providers.<provider>.aliases]` table: `"raw-id" = "canonical-id"`.
     #[serde(default)]
     aliases: BTreeMap<String, String>,
+    /// `[[providers.<provider>.modifiers]]` entries (D18).
+    #[serde(default)]
+    modifiers: Vec<PriceModifierToml>,
+}
+
+/// On-disk form of a modifier entry: one rate statement that applies to
+/// several models from the same date.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PriceModifierToml {
+    dimension: String,
+    value: String,
+    models: Vec<String>,
+    valid_from: String,
+    input_mult: f64,
+    output_mult: f64,
+    cache_read_mult: f64,
+    cache_write_mult: f64,
+    source_url: String,
+    source_accessed_at: String,
+    valid_from_source: String,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+fn is_iso_date(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+}
+
+/// Expand and validate one provider's modifier entries against its
+/// model rows.
+fn expand_modifiers(
+    provider_id: &str,
+    models: &BTreeMap<String, Vec<ModelPricing>>,
+    entries: Vec<PriceModifierToml>,
+) -> Result<Vec<PriceModifier>> {
+    let invalid = |message: String| CoreError::InvalidPricingModifier(message);
+    let mut expanded: Vec<PriceModifier> = Vec::new();
+    for entry in entries {
+        let label = format!(
+            "{provider_id} {}={} from {}",
+            entry.dimension, entry.value, entry.valid_from
+        );
+        if !MODIFIER_DIMENSIONS
+            .iter()
+            .any(|(dimension, value)| *dimension == entry.dimension && *value == entry.value)
+        {
+            return Err(invalid(format!(
+                "{label}: unknown dimension/value pair (known: {MODIFIER_DIMENSIONS:?})"
+            )));
+        }
+        if !is_iso_date(&entry.valid_from) || !is_iso_date(&entry.source_accessed_at) {
+            return Err(invalid(format!(
+                "{label}: valid_from and source_accessed_at must be YYYY-MM-DD"
+            )));
+        }
+        if entry.valid_from_source.trim().is_empty() || entry.source_url.trim().is_empty() {
+            return Err(invalid(format!(
+                "{label}: source_url and valid_from_source are required"
+            )));
+        }
+        for multiplier in [
+            entry.input_mult,
+            entry.output_mult,
+            entry.cache_read_mult,
+            entry.cache_write_mult,
+        ] {
+            if !multiplier.is_finite() || multiplier <= 0.0 {
+                return Err(invalid(format!(
+                    "{label}: multipliers must be finite and positive"
+                )));
+            }
+        }
+        if entry.models.is_empty() {
+            return Err(invalid(format!("{label}: models is empty")));
+        }
+        for model in &entry.models {
+            if !models.contains_key(model) {
+                return Err(invalid(format!(
+                    "{label}: model {model} has no pricing row (use the canonical id, not an alias)"
+                )));
+            }
+            if expanded.iter().any(|existing| {
+                existing.model == *model
+                    && existing.dimension == entry.dimension
+                    && existing.value == entry.value
+                    && existing.valid_from == entry.valid_from
+            }) {
+                return Err(invalid(format!("{label}: model {model} listed twice")));
+            }
+            expanded.push(PriceModifier {
+                model: model.clone(),
+                dimension: entry.dimension.clone(),
+                value: entry.value.clone(),
+                valid_from: entry.valid_from.clone(),
+                input_mult: entry.input_mult,
+                output_mult: entry.output_mult,
+                cache_read_mult: entry.cache_read_mult,
+                cache_write_mult: entry.cache_write_mult,
+                source_url: entry.source_url.clone(),
+                source_accessed_at: entry.source_accessed_at.clone(),
+                valid_from_source: entry.valid_from_source.clone(),
+                notes: entry.notes.clone(),
+            });
+        }
+    }
+    Ok(expanded)
 }
 
 /// Each model entry is either a single `ModelPricing` (legacy single-row
@@ -222,12 +374,14 @@ impl PricingFile {
                 rows.sort_by(|a, b| a.valid_from.cmp(&b.valid_from));
                 models.insert(model_id, rows);
             }
+            let modifiers = expand_modifiers(&provider_id, &models, provider_toml.modifiers)?;
             providers.insert(
                 provider_id,
                 ProviderPricing {
                     display_name: provider_toml.display_name,
                     models,
                     aliases: provider_toml.aliases,
+                    modifiers,
                 },
             );
         }
@@ -298,6 +452,12 @@ impl PricingFile {
             .find(|p| p.valid_from.as_str() <= as_of_date)
     }
 
+    /// Count of `pricing_modifiers` rows the file expands to.
+    #[must_use]
+    pub fn modifier_row_count(&self) -> usize {
+        self.providers.values().map(|p| p.modifiers.len()).sum()
+    }
+
     /// Total count of priced model rows across all providers — used by the
     /// `/api/v1/health` endpoint. A model with multiple `valid_from` rows
     /// counts once per row, mirroring `env_factors`'s per-row counting.
@@ -351,6 +511,14 @@ impl PricingFile {
                         if MARKERS.iter().any(|m| lower.contains(m)) {
                             return true;
                         }
+                    }
+                }
+            }
+            for modifier in &provider.modifiers {
+                if let Some(notes) = &modifier.notes {
+                    let lower = notes.to_lowercase();
+                    if MARKERS.iter().any(|m| lower.contains(m)) {
+                        return true;
                     }
                 }
             }
@@ -797,4 +965,107 @@ source_accessed_at = "2026-08-02"
         assert!(f.providers["anthropic"].aliases.is_empty());
         assert_eq!(f.canonical_model("anthropic", "claude-haiku-4-5"), "claude-haiku-4-5");
     }
+
+    // ---- D18 modifiers ----
+
+    const MODIFIER_BASE: &str = r#"
+schema_version = 1
+file_status = "production"
+
+[providers.anthropic]
+display_name = "Anthropic"
+
+[providers.anthropic.aliases]
+"claude-opus-4" = "claude-opus-4-8"
+
+[providers.anthropic.models."claude-opus-4-8"]
+display_name = "Claude Opus 4.8"
+valid_from = "2026-05-28"
+input_usd_per_mtok = 5.00
+output_usd_per_mtok = 25.00
+cache_read_usd_per_mtok = 0.50
+cache_write_5m_multiplier = 1.25
+cache_write_1h_multiplier = 2.00
+source_url = "https://example.test/pricing"
+source_accessed_at = "2026-12-12"
+"#;
+
+    fn with_modifier(body: &str) -> String {
+        format!("{MODIFIER_BASE}\n[[providers.anthropic.modifiers]]\n{body}")
+    }
+
+    const GOOD_MODIFIER: &str = r#"
+dimension = "speed"
+value = "fast"
+models = ["claude-opus-4-8"]
+valid_from = "2026-05-28"
+input_mult = 2.0
+output_mult = 2.0
+cache_read_mult = 2.0
+cache_write_mult = 2.0
+source_url = "https://example.test/fast"
+source_accessed_at = "2026-12-12"
+valid_from_source = "launch post, 2026-05-28"
+"#;
+
+    #[test]
+    fn modifier_entry_expands_per_model() {
+        let parsed = PricingFile::parse(&with_modifier(GOOD_MODIFIER)).unwrap();
+        assert_eq!(parsed.modifier_row_count(), 1);
+        let modifier = &parsed.providers["anthropic"].modifiers[0];
+        assert_eq!(modifier.model, "claude-opus-4-8");
+        assert_eq!(modifier.dimension, "speed");
+        assert!((modifier.output_mult - 2.0).abs() < f64::EPSILON);
+    }
+
+    fn rejects(body: &str, needle: &str) {
+        let error = PricingFile::parse(&with_modifier(body)).unwrap_err().to_string();
+        assert!(error.contains(needle), "{error} should mention {needle}");
+    }
+
+    #[test]
+    fn modifier_validation_refuses_bad_entries() {
+        rejects(&GOOD_MODIFIER.replace("\"fast\"", "\"turbo\""), "unknown dimension/value");
+        rejects(&GOOD_MODIFIER.replace("\"speed\"", "\"inference_geo\""), "unknown dimension/value");
+        rejects(&GOOD_MODIFIER.replace("[\"claude-opus-4-8\"]", "[\"claude-opus-4\"]"), "use the canonical id");
+        rejects(&GOOD_MODIFIER.replace("[\"claude-opus-4-8\"]", "[]"), "models is empty");
+        rejects(
+            &GOOD_MODIFIER.replace("[\"claude-opus-4-8\"]", "[\"claude-opus-4-8\", \"claude-opus-4-8\"]"),
+            "listed twice",
+        );
+        rejects(&GOOD_MODIFIER.replace("input_mult = 2.0", "input_mult = 0.0"), "finite and positive");
+        rejects(&GOOD_MODIFIER.replace("\"2026-05-28\"", "\"May 28\""), "YYYY-MM-DD");
+        rejects(&GOOD_MODIFIER.replace("\"launch post, 2026-05-28\"", "\" \""), "valid_from_source");
+        // A required key missing is a parse error, not a silent default.
+        let missing = GOOD_MODIFIER.replace("valid_from_source = \"launch post, 2026-05-28\"\n", "");
+        assert!(PricingFile::parse(&with_modifier(&missing)).is_err());
+        let unknown_key = format!("{GOOD_MODIFIER}threshold = 5\n");
+        assert!(PricingFile::parse(&with_modifier(&unknown_key)).is_err());
+    }
+
+    #[test]
+    fn modifier_notes_are_checked_for_seed_markers() {
+        let seeded = format!("{GOOD_MODIFIER}notes = \"Seed value, check later\"\n");
+        assert!(PricingFile::parse(&with_modifier(&seeded)).unwrap().has_seed_markers());
+    }
+
+    /// The shipped file: every modifier row carries a dated source, and
+    /// none is dated the day the file was published (the v0.1.11 rule).
+    #[test]
+    fn embedded_modifiers_are_sourced_and_counted() {
+        let file = PricingFile::embedded_default().unwrap();
+        let modifiers = &file.providers["anthropic"].modifiers;
+        let count = |dimension: &str| modifiers.iter().filter(|m| m.dimension == dimension).count();
+        assert_eq!(count("speed"), 6);
+        assert_eq!(count("inference_geo"), 15);
+        assert_eq!(count("prompt_tier"), 1);
+        assert_eq!(count("batch"), 0);
+        let published = file.file_published.as_deref().unwrap();
+        for modifier in modifiers {
+            assert_ne!(modifier.valid_from, published, "{modifier:?}");
+            assert!(!modifier.valid_from_source.trim().is_empty());
+        }
+        assert!(!file.has_seed_markers());
+    }
+
 }

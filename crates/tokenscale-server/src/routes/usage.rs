@@ -290,6 +290,10 @@ pub struct ModelImpact {
     /// to `eventsMissingEnvFactor`.
     #[serde(rename = "eventsMissingPricing")]
     pub events_missing_pricing: i64,
+    /// D18: fast-mode events priced at the standard rate because no
+    /// sourced fast-mode modifier covers their model and date.
+    #[serde(rename = "eventsFastPremiumUnsourced")]
+    pub events_fast_premium_unsourced: i64,
     /// Number of events whose env_factor row was missing entirely. The
     /// dashboard surfaces this as "X events without factor data".
     #[serde(rename = "eventsMissingEnvFactor")]
@@ -502,6 +506,7 @@ pub async fn daily_handler(
                 cost_usd_cache_write_1h: row.cost_usd_cache_write_1h,
                 cost_usd_total: row.cost_usd_total,
                 events_missing_pricing: row.events_missing_pricing,
+                events_fast_premium_unsourced: row.events_fast_premium_unsourced,
                 events_missing_env_factor: row.events_missing_env_factor,
                 events_using_fallback_pue: row.events_using_fallback_pue,
                 events_using_fallback_wue: row.events_using_fallback_wue,
@@ -772,6 +777,10 @@ pub struct SessionRow {
     pub cost_usd_total: Option<f64>,
     #[serde(rename = "eventsMissingPricing")]
     pub events_missing_pricing: i64,
+    /// D18: fast-mode events priced at the standard rate because no
+    /// sourced fast-mode modifier covers their model and date.
+    #[serde(rename = "eventsFastPremiumUnsourced")]
+    pub events_fast_premium_unsourced: i64,
     #[serde(rename = "eventsMissingEnvFactor")]
     pub events_missing_env_factor: i64,
     #[serde(rename = "eventsUsingFallbackPue")]
@@ -899,6 +908,7 @@ pub async fn sessions_handler(
                 cost_usd_cache_write_1h: row.cost_usd_cache_write_1h,
                 cost_usd_total: row.cost_usd_total,
                 events_missing_pricing: row.events_missing_pricing,
+                events_fast_premium_unsourced: row.events_fast_premium_unsourced,
                 events_missing_env_factor: row.events_missing_env_factor,
                 events_using_fallback_pue: row.events_using_fallback_pue,
                 events_using_fallback_wue: row.events_using_fallback_wue,

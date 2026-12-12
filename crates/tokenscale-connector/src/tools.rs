@@ -350,6 +350,7 @@ struct Totals {
     cache_write_tokens: u64,
     cost_usd: f64,
     events_missing_pricing: u64,
+    events_fast_premium_unsourced: u64,
     events_missing_captures: u64,
 }
 
@@ -362,6 +363,7 @@ impl Totals {
         self.cache_write_tokens += cell.cache_write_5m_tokens + cell.cache_write_1h_tokens;
         self.cost_usd += cell.cost_usd;
         self.events_missing_pricing += cell.events_missing_pricing;
+        self.events_fast_premium_unsourced += cell.events_fast_premium_unsourced;
         self.events_missing_captures += cell.events_missing_captures;
     }
 
@@ -373,6 +375,7 @@ impl Totals {
         self.cache_write_tokens += other.cache_write_tokens;
         self.cost_usd += other.cost_usd;
         self.events_missing_pricing += other.events_missing_pricing;
+        self.events_fast_premium_unsourced += other.events_fast_premium_unsourced;
         self.events_missing_captures += other.events_missing_captures;
     }
 
@@ -441,6 +444,15 @@ fn unpriced_note(totals: &Totals) -> Option<String> {
         format!(
             "{} event(s) used a model with no price row and are counted as zero cost.",
             totals.events_missing_pricing
+        )
+    })
+}
+
+fn fast_unsourced_note(totals: &Totals) -> Option<String> {
+    (totals.events_fast_premium_unsourced > 0).then(|| {
+        format!(
+            "{} fast-mode event(s) have no sourced fast-mode rate for their model and date and are priced at the standard rate, so metered_fast_share understates.",
+            totals.events_fast_premium_unsourced
         )
     })
 }
@@ -897,6 +909,7 @@ async fn session_cost<S: BudgetDataSource>(
         });
     }
     push_note(&mut notes, unpriced_note(&totals));
+    push_note(&mut notes, fast_unsourced_note(&totals));
     push_note(&mut notes, non_billable_note(set_aside));
     push_note(&mut notes, captures_note(&totals));
     notes.push(
@@ -1087,6 +1100,7 @@ async fn usage_summary<S: BudgetDataSource>(
     let mut notes = Vec::new();
     push_note(&mut notes, freshness.note.clone());
     push_note(&mut notes, unpriced_note(&totals));
+    push_note(&mut notes, fast_unsourced_note(&totals));
     push_note(&mut notes, non_billable_note(set_aside));
     push_note(&mut notes, captures_note(&totals));
 
@@ -1455,6 +1469,7 @@ pub(crate) mod test_support {
             cache_write_1h_tokens: 7_000,
             cost_usd: cost,
             events_missing_pricing: 0,
+            events_fast_premium_unsourced: 0,
             events_non_billable: 0,
             events_missing_captures: 0,
             first_event_at: None,

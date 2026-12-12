@@ -32,18 +32,6 @@ Format: each entry has a status, the question, why it matters, what good answers
 
 **What good answers look like**: a dated first-party or peer-reviewed per-query energy figure for a production search engine, with its boundary stated (index serving only, or including crawling and indexing amortized).
 
-### Prompt-length-tiered pricing (Haiku 5.5)
-
-**Status**: Open (filed 2026-10-07; implementation tracked as Issue #11).
-
-**Question**: How should tokenscale represent and apply per-request price tiers keyed on prompt length, now that Claude Haiku 5.5 charges 5x more for prompts over 100,000 tokens?
-
-**Why it matters**: the pricing schema has one rate per (provider, model, valid_from). v0.1.23 ships the under-100k tier only, so long-context Haiku 5.5 requests are underpriced 5x. We already record per-event input and cache token counts, so the tier is computable; the open questions are representation (second rate set on the row vs a tier table) and whether Anthropic's threshold counts cached tokens as part of the prompt.
-
-
-**Decision**: D18 (`roadmap-usage-schema-cost-energy.md`, signed off 2026-12-12): a time-anchored `prompt_tier` modifier row, not a second rate set. The pricing page settles the threshold question: the prompt "counts all of its input tokens, including cache reads and cache writes", and a request over it "pays the higher prices even when part of its prompt is a cache hit". Open until D18 ships.
----
-
 ### Claude serving-mix apportionment (AWS vs Google TPU vs SpaceX Colossus vs others)
 
 **Status**: Open (filed Sweep #3, 2026-08-25; updated Sweep #4, 2026-12-05). Narrowed, not resolved.
@@ -269,6 +257,17 @@ The hard trigger above ("must land before the next Anthropic price change") is d
 ## Resolved
 
 (Move entries here when they're answered in `research-log.md`.)
+
+### Prompt-length-tiered pricing (Haiku 5.5)
+
+**Status**: Resolved by v0.1.32, 2026-12-12 (D18). Filed 2026-10-07; implementation tracked as Issue #11.
+
+**Question**: How should tokenscale represent and apply per-request price tiers keyed on prompt length, now that Claude Haiku 5.5 charges 5x more for prompts over 100,000 tokens?
+
+**Why it matters**: the pricing schema has one rate per (provider, model, valid_from). v0.1.23 ships the under-100k tier only, so long-context Haiku 5.5 requests are underpriced 5x. We already record per-event input and cache token counts, so the tier is computable; the open questions are representation (second rate set on the row vs a tier table) and whether Anthropic's threshold counts cached tokens as part of the prompt.
+
+**Decision**: D18 (`roadmap-usage-schema-cost-energy.md`, signed off 2026-12-12): a time-anchored `prompt_tier` modifier row, not a second rate set. The pricing page settles the threshold question: the prompt "counts all of its input tokens, including cache reads and cache writes", and a request over it "pays the higher prices even when part of its prompt is a cache hit". Shipped in v0.1.32: a `prompt_tier = "over_100k"` modifier on `claude-haiku-5-5` from its launch, 2026-10-07, at 5x on every category, sourced to the launch post's "prompts up to / over 100k" price column. On the maintainer's database it moved 21 requests from $0.10 to $0.50.
+---
 
 ### Jegham et al. live dashboard: post-Feb-2025 Claude entries
 

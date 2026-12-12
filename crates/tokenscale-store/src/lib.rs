@@ -22,6 +22,7 @@ mod budget_queries;
 mod captures_backfill;
 mod commit_data;
 mod commit_extract;
+mod cost_sql;
 mod database;
 mod error;
 mod events;

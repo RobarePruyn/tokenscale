@@ -10,6 +10,21 @@ Newest releases on top. Unreleased changes accumulate under `## Unreleased`.
 
 ---
 
+## v0.1.32, 2026-12-12
+
+**Price modifiers: fast mode, US-only inference and the Haiku 5.5 long-prompt tier are priced.** Phase 2 of `docs/roadmap-usage-schema-cost-energy.md` (D18 and D19, signed off 2026-12-12). Until now every path priced these requests at the standard rate.
+
+- **Modifier rows (D18).** `pricing.toml` 1.7 adds `[[providers.anthropic.modifiers]]` entries: multipliers on a model's base rates for events with `speed = fast`, `inference_geo = us`, a prompt over 100,000 tokens (input plus cache reads and writes), or batch. Each row is time-anchored like the base rows and needs a dated source for its `valid_from`; the loader refuses one without it. v1.7 carries fast mode for Opus 4.6 and 4.7 (6x), Opus 4.8, Opus 5, Opus 5.5 and Fable 5.2 (2x); US-only inference at 1.1x for every 4.6 and later model; and the Haiku 5.5 tier at 5x. Mythos 5.2 fast mode has no dated source and no row; batch is reserved with no rows. Sources and the gaps are in `docs/cost-methodology.md`.
+- **Unsourced fast traffic is counted.** A fast-mode event with no modifier row for its model and date is priced at the standard rate and counted as `events_fast_premium_unsourced`; the budget connector adds a note when it is nonzero, and the dashboard API returns `eventsFastPremiumUnsourced`.
+- **One cost expression (D19).** The impact aggregate, the session list, and the budget connector's usage cells and latest-request cost now share one set of SQL fragments (`crates/tokenscale-store/src/cost_sql.rs`), with a test that prices one fixture through all four and requires the same total. `metered_fast_share` reports the fast rate.
+- **History moves, by design.** Cost is computed at query time, so earlier events are repriced on upgrade; nothing stored changes and no backfill is needed. On the maintainer's database all-time list-price cost rose $71.32: the 139 fast-mode events of 2026-06-02 went from $41.79 to $112.72, and 21 long Haiku 5.5 prompts from $0.10 to $0.50. Energy figures do not change.
+
+**Migration (FORWARD-ONLY):** `20261212000002_pricing_modifiers.sql` adds one table, `pricing_modifiers`, filled from `pricing.toml` at startup. A binary older than v0.1.32 refuses to open a database that carries it. Back up first if you may need to go back.
+
+**Tests:** 385 pass (378 at v0.1.31, 7 new: the four-path agreement test, a per-case pricing test, four loader tests and a sync test). Real-database smoke on a copy: migration and sync clean, `quick_check` ok, figures as above, second run unchanged.
+
+---
+
 ## v0.1.31, 2026-12-12
 
 **Ingest correctness: final output counts, the cache-write total, and the usage fields that were dropped.** An outside review of the usage object, checked against real transcripts and the database, found the ingest losing tokens in two ways and dropping four usage fields. Decisions D15 to D23 and D-R11 to D-R17 are in `docs/roadmap-usage-schema-cost-energy.md`, all signed off 2026-12-12; this release carries phase 1 of them. Price modifiers (fast mode, US-only inference, the Haiku 5.5 long-prompt tier) are phase 2, and the energy-structure views are phase 3.

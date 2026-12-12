@@ -86,6 +86,9 @@ pub struct UsageCell {
     pub cache_write_1h_tokens: u64,
     pub cost_usd: f64,
     pub events_missing_pricing: u64,
+    /// Fast-mode events priced at the standard rate because no sourced
+    /// fast-mode rate covers their model and date (D18).
+    pub events_fast_premium_unsourced: u64,
     /// Local entries with a placeholder model (`<synthetic>`): no
     /// request was made and nothing was billed.
     pub events_non_billable: u64,

@@ -36,6 +36,9 @@ pub struct PricingSyncSummary {
     /// D1 (v0.1.20): number of `(provider, raw -> canonical)` alias rows
     /// synced into `model_aliases`.
     pub alias_rows: usize,
+    /// D18 (v0.1.32): number of `pricing_modifiers` rows synced, one per
+    /// (model, dimension, value, valid_from).
+    pub modifier_rows: usize,
 }
 
 /// Replace the contents of the `pricing` table with what the in-memory
@@ -106,6 +109,40 @@ pub async fn sync_pricing(
             .execute(&mut *transaction)
             .await?;
             summary.alias_rows += 1;
+        }
+    }
+
+    // D18: modifiers, same replace-on-startup posture and the same
+    // transaction, so a modifier can never be observed without the base
+    // row it multiplies.
+    sqlx::query("DELETE FROM pricing_modifiers")
+        .execute(&mut *transaction)
+        .await?;
+    for (provider_id, provider) in &pricing_file.providers {
+        for modifier in &provider.modifiers {
+            sqlx::query(
+                "INSERT INTO pricing_modifiers (
+                    provider, model, dimension, value, valid_from,
+                    input_mult, output_mult, cache_read_mult, cache_write_mult,
+                    source_url, source_accessed_at, valid_from_source, notes
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(provider_id)
+            .bind(&modifier.model)
+            .bind(&modifier.dimension)
+            .bind(&modifier.value)
+            .bind(&modifier.valid_from)
+            .bind(modifier.input_mult)
+            .bind(modifier.output_mult)
+            .bind(modifier.cache_read_mult)
+            .bind(modifier.cache_write_mult)
+            .bind(&modifier.source_url)
+            .bind(&modifier.source_accessed_at)
+            .bind(&modifier.valid_from_source)
+            .bind(modifier.notes.as_deref())
+            .execute(&mut *transaction)
+            .await?;
+            summary.modifier_rows += 1;
         }
     }
 
@@ -451,4 +488,30 @@ egrid_subregion_full_name = "SERC Virginia/Carolina"
         let cost = row.cost_usd_total.expect("priced");
         assert!((cost - 1.5).abs() < 1e-9, "cost_usd_total={cost}");
     }
+
+    #[tokio::test]
+    async fn sync_lands_modifier_rows_and_replaces_them() {
+        let database = Database::open_in_memory_for_tests().await.unwrap();
+        let file = PricingFile::embedded_default().unwrap();
+        let summary = sync_pricing(&database, &file).await.unwrap();
+        assert_eq!(summary.modifier_rows, file.modifier_row_count());
+        assert_eq!(summary.modifier_rows, 22);
+        // Idempotent: a second sync replaces rather than duplicates.
+        sync_pricing(&database, &file).await.unwrap();
+        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM pricing_modifiers")
+            .fetch_one(database.pool())
+            .await
+            .unwrap();
+        assert_eq!(count.0, 22);
+        let fast: (f64, String) = sqlx::query_as(
+            "SELECT output_mult, valid_from FROM pricing_modifiers
+              WHERE model = 'claude-opus-4-8' AND dimension = 'speed'",
+        )
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+        assert!((fast.0 - 2.0).abs() < f64::EPSILON);
+        assert_eq!(fast.1, "2026-05-28");
+    }
+
 }

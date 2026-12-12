@@ -23,7 +23,9 @@ Cache savings (the "Cache hits" strip below the cards) is derived from the same 
 
 ### 1. API list rates, no volume / enterprise / batch discount
 
-Counterfactual cost uses the per-million-token rates published in [`pricing.toml`](https://github.com/RobarePruyn/tokenscale/blob/main/pricing.toml), which mirror Anthropic's posted API list rates. No volume tiers are modeled. No enterprise discount is applied. The batch API's 50% discount isn't modeled either.
+Counterfactual cost uses the per-million-token rates published in [`pricing.toml`](https://github.com/RobarePruyn/tokenscale/blob/main/pricing.toml), which mirror Anthropic's posted API list rates. No volume tiers are modeled. No enterprise discount is applied. The batch API's 50% discount isn't modeled either: no ingest path records batch traffic, so the `batch` modifier dimension exists but carries no rows.
+
+Since v0.1.32 the list rate is adjusted per event for the premiums Anthropic publishes as multipliers: fast mode, US-only inference, and the Haiku 5.5 long-prompt tier. See "Price modifiers" below.
 
 If you have an enterprise contract that gives you a different rate, the counterfactual over-states what the API would actually cost you, which in turn over-states your subscription savings. The number is still a defensible upper bound — your real API cost is at most the list-rate counterfactual, often less.
 
@@ -34,6 +36,23 @@ Since v0.1.13 the cost side resolves each event against the pricing row whose `v
 The assumption that remains: **the `valid_from` dates are only as accurate as their sources.** Sourced rows carry exact launch dates; conservative-estimate rows are deliberately biased earlier (the D3 dating rule), which can only under-split rate eras, never silently drop events. An event predating every row for its model resolves to no price and renders as the missing-value placeholder rather than a wrong dollar figure. Data corrections to rates themselves (as in the 2026-05-18 entry below) still shift history, because fixing a wrong number is the point.
 
 (This section previously described the pre-v0.1.13 state, where a single window-wide rate applied retroactively to all events. That gap was closed by v0.1.13; see the corrections log below for the audit trail. Section rewritten 2026-06-16.)
+
+#### Price modifiers (v0.1.32, D18 and D19)
+
+Some prices depend on how a request ran, not only on its model and date. `pricing.toml` carries these as `[[providers.anthropic.modifiers]]` entries, synced into the `pricing_modifiers` table. Each is a set of four multipliers (input, output, cache read, cache write) on the base row of each listed model, for events that carry one dimension value, from a dated `valid_from` on:
+
+| Dimension | Matches an event when | Rows in v1.7 |
+|---|---|---|
+| `speed = fast` | `events.speed` is `fast` | Opus 4.6 and 4.7 at 6x; Opus 4.8, Opus 5, Opus 5.5 and Fable 5.2 at 2x |
+| `inference_geo = us` | `events.inference_geo` is `us` | 1.1x on every Claude 4.6 and later model |
+| `prompt_tier = over_100k` | input + cache read + cache writes exceed 100,000 | Haiku 5.5 at 5x |
+| `batch = batch` | `events.service_tier` is `batch` | none (reserved) |
+
+An event's rate is the base rate times the product of every modifier that matches it, so a fast US-only request pays 2.0 x 1.1. Each modifier resolves its own `valid_from` the same way the base row does. Every row needs a dated statement for its `valid_from`, quoted in `valid_from_source`; the loader refuses a row without one, and refuses an unknown dimension, an alias in place of a model key, or a non-positive multiplier.
+
+A fast-mode event whose model and date have no fast-mode row is priced at the standard rate and counted as `events_fast_premium_unsourced`. The budget connector adds a note when that count is nonzero, and the dashboard API returns it as `eventsFastPremiumUnsourced`. The one current gap is Mythos 5.2: the pricing page lists its fast rate (16 / 80 per MTok, 2x), but no dated statement says when it began, so it has no row.
+
+All four pricing paths (the impact aggregate, the session list, and the budget connector's usage cells and latest request) build their cost from one set of SQL fragments in `crates/tokenscale-store/src/cost_sql.rs`. A test prices one fixture through every path and requires the same total.
 
 ### 3. Subscription pro-rating: flat daily
 
@@ -65,6 +84,16 @@ UTC. All `date(occurred_at)` extraction in the SQL aggregation uses UTC YYYY-MM-
 ## Corrections log
 
 This section dates every correction applied to the cost factor file (`pricing.toml`). It is the cost-side analog to `docs/research-log.md`. Append-only; never rewrite or delete an entry.
+
+### 2026-12-12: v0.1.32, price modifiers (fast mode, US-only inference, Haiku 5.5 long prompts)
+
+**What changed**: `pricing.toml` 1.6 to 1.7. No base rate changed. Eight modifier entries (22 rows) were added; see "Price modifiers" above. Sources, all accessed 2026-12-12: the pricing page; the release notes (dated entries for Opus 4.7, Opus 4.8, Opus 5.5, Opus 5 and Fable 5.2 fast mode); the Opus 4.8 launch post of 2026-05-28 ("Pricing for fast mode is $10 per million input tokens and $50 per million output tokens", and "three times cheaper than it was for previous models"); the Haiku 5.5 launch post of 2026-10-07 (prices up to and over 100k); and the repo's own 2026-05-18 capture of the pricing page ("6x standard rates", $30 / $150, for Opus 4.6 and 4.7). Web archive snapshots were not used.
+
+**Why**: fast mode, US-only inference and the Haiku 5.5 tier were priced at the standard rate on every path (findings A2, A5 and A6 in `roadmap-usage-schema-cost-energy.md`).
+
+**Impact**: on the maintainer's database, all-time list-price cost rose $71.32 (0.2 percent). The 139 fast-mode events of 2026-06-02 moved from $41.79 to $112.72: Opus 4.7 at 6x ($7.28 to $43.70) and Opus 4.8 at 2x ($34.51 to $69.02). 21 Haiku 5.5 requests over 100k moved from $0.10 to $0.50. No event carries `inference_geo = us`, so the residency premium moves nothing today. Energy is unaffected: modifiers are prices only (fast-mode energy is an open question, D-R15).
+
+**Not written, for want of a dated source**: Mythos 5.2 fast mode; Opus 4.6 fast mode and US-only inference before 2026-05-18 (their release-note entries were read only in summary); Claude Mythos Preview residency; batch.
 
 ### 2026-11-06: v0.1.24, Sonnet 5.5 cache-read price change (Issue #12)
 

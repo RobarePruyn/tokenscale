@@ -26,6 +26,7 @@
 use serde::Serialize;
 use sqlx::QueryBuilder;
 
+use crate::cost_sql;
 use crate::error::Result;
 use crate::queries::{Granularity, ALL_PROVIDERS};
 use crate::Database;
@@ -117,6 +118,10 @@ pub struct ImpactByBucketRow {
     /// counter is how the dashboard surfaces "X events lacked pricing
     /// at their occurred_at."
     pub events_missing_pricing: i64,
+
+    /// D18: fast-mode events priced at the standard rate because no
+    /// sourced fast-mode modifier covers their model and date.
+    pub events_fast_premium_unsourced: i64,
 
     /// Number of events whose env_factor row was missing entirely
     /// (model isn't in `env_factors` at the event's `occurred_at`).
@@ -293,50 +298,46 @@ pub async fn aggregate_impact_by_bucket(
         -- token type separately so the stack-by-token-type Cost (USD)
         -- view can render its segments without re-deriving the math —
         -- the total is just the Rust-side sum of the five.
-        SUM(events.input_tokens * COALESCE(pr.input_usd_per_mtok, 0) / 1000000.0)
+        SUM(");
+    builder.push(cost_sql::COST_INPUT);
+    builder.push(")
                                                          AS cost_usd_input,
-        SUM(events.output_tokens * COALESCE(pr.output_usd_per_mtok, 0) / 1000000.0)
+        SUM(");
+    builder.push(cost_sql::COST_OUTPUT);
+    builder.push(")
                                                          AS cost_usd_output,
-        SUM(events.cache_read_tokens * COALESCE(pr.cache_read_usd_per_mtok, 0) / 1000000.0)
+        SUM(");
+    builder.push(cost_sql::COST_CACHE_READ);
+    builder.push(")
                                                          AS cost_usd_cache_read,
-        SUM(events.cache_write_5m_tokens * COALESCE(pr.cache_write_5m_multiplier, 0)
-                                         * COALESCE(pr.input_usd_per_mtok, 0) / 1000000.0)
+        SUM(");
+    builder.push(cost_sql::COST_CACHE_WRITE_5M);
+    builder.push(")
                                                          AS cost_usd_cache_write_5m,
-        SUM(events.cache_write_1h_tokens * COALESCE(pr.cache_write_1h_multiplier, 0)
-                                         * COALESCE(pr.input_usd_per_mtok, 0) / 1000000.0)
+        SUM(");
+    builder.push(cost_sql::COST_CACHE_WRITE_1H);
+    builder.push(")
                                                          AS cost_usd_cache_write_1h,
         SUM(CASE WHEN pr.id IS NULL THEN 1 ELSE 0 END)   AS events_missing_pricing,
+        SUM(");
+    builder.push(cost_sql::FAST_PREMIUM_UNSOURCED);
+    builder.push(")  AS events_fast_premium_unsourced,
         SUM(CASE WHEN ef.id IS NULL THEN 1 ELSE 0 END)   AS events_missing_env_factor,
         SUM(CASE WHEN gf.pue IS NULL THEN 1 ELSE 0 END)  AS events_using_fallback_pue,
         SUM(CASE WHEN gf.water_l_per_kwh IS NULL THEN 1 ELSE 0 END) AS events_using_fallback_wue,
         COUNT(*)                                         AS events_count
        FROM events
        JOIN sources ON sources.kind = events.source
-       -- D1: map alias model IDs to their canonical row key. events.model
-       -- stays raw for grouping/display; only resolution uses the mapping.
-       LEFT JOIN model_aliases ma
-              ON ma.provider = sources.provider
-             AND ma.raw = events.model
+       -- D19: alias map, time-anchored pricing and the D18 modifier
+       -- joins, shared with every pricing path (cost_sql.rs). events.model
+       -- stays raw for grouping/display; only resolution uses the mapping.");
+    builder.push(cost_sql::PRICED_JOINS);
+    builder.push("
        LEFT JOIN env_factors ef
               ON ef.provider = sources.provider
              AND ef.model = COALESCE(ma.canonical, events.model)
              AND ef.valid_from = (
                  SELECT MAX(valid_from) FROM env_factors
-                  WHERE provider = sources.provider
-                    AND model = COALESCE(ma.canonical, events.model)
-                    AND valid_from <= date(events.occurred_at)
-             )
-       -- Phase C: per-event time-anchored pricing join, same shape as
-       -- env_factors above. The correlated subquery picks the row whose
-       -- valid_from is the latest date ≤ event.occurred_at. Pre-launch
-       -- events (no qualifying row) fall through as NULL, the
-       -- COALESCE in the cost SUM treats them as zero contribution,
-       -- and the events_missing_pricing counter tracks the count.
-       LEFT JOIN pricing pr
-              ON pr.provider = sources.provider
-             AND pr.model = COALESCE(ma.canonical, events.model)
-             AND pr.valid_from = (
-                 SELECT MAX(valid_from) FROM pricing
                   WHERE provider = sources.provider
                     AND model = COALESCE(ma.canonical, events.model)
                     AND valid_from <= date(events.occurred_at)
@@ -408,6 +409,7 @@ struct RawImpactByBucketRow {
     cost_usd_cache_write_5m: f64,
     cost_usd_cache_write_1h: f64,
     events_missing_pricing: i64,
+    events_fast_premium_unsourced: i64,
     max_uncertainty_pct: i32,
     grid_co2e_uncertainty_pct: i32,
     grid_water_uncertainty_pct: i32,
@@ -499,6 +501,7 @@ impl RawImpactByBucketRow {
             cost_usd_cache_write_1h: self.cost_usd_cache_write_1h,
             cost_usd_total,
             events_missing_pricing: self.events_missing_pricing,
+            events_fast_premium_unsourced: self.events_fast_premium_unsourced,
             events_missing_env_factor: self.events_missing_env_factor,
             events_using_fallback_pue: self.events_using_fallback_pue,
             events_using_fallback_wue: self.events_using_fallback_wue,

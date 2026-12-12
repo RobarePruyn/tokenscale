@@ -48,7 +48,7 @@ pub use impact::{
     combine_uncertainty_pct, compute_impact, EnvironmentalImpact, EventTokenCounts,
     FactorsProvenance, ImpactInputs,
 };
-pub use pricing::{ModelPricing, PricingFile, ProviderPricing};
+pub use pricing::{ModelPricing, PriceModifier, PricingFile, ProviderPricing, MODIFIER_DIMENSIONS};
 pub use rate_limit::RateLimitReading;
 pub use tool_data::{FileSnapshot, ToolResult, ToolUse};
 

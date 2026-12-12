@@ -10,6 +10,7 @@
 use chrono::{DateTime, Utc};
 use sqlx::{QueryBuilder, Row, Sqlite};
 
+use crate::cost_sql;
 use crate::error::Result;
 use crate::Database;
 
@@ -60,6 +61,9 @@ pub struct UsageCostRow {
     pub cache_write_1h_tokens: i64,
     pub cost_usd: f64,
     pub events_missing_pricing: i64,
+    /// D18: fast-mode events priced at the standard rate because no
+    /// sourced fast-mode modifier covers their model and date.
+    pub events_fast_premium_unsourced: i64,
     /// Entries Claude Code writes locally with a placeholder model such
     /// as `<synthetic>`: no request was made and nothing was billed.
     /// They carry no tokens, are not a pricing gap, and are counted
@@ -98,18 +102,18 @@ pub async fn usage_cost_rows(
             SUM(events.cache_read_tokens)                  AS cache_read_tokens,
             SUM(events.cache_write_5m_tokens)              AS cache_write_5m_tokens,
             SUM(events.cache_write_1h_tokens)              AS cache_write_1h_tokens,
-            SUM(
-                (events.input_tokens * COALESCE(pr.input_usd_per_mtok, 0)
-                 + events.output_tokens * COALESCE(pr.output_usd_per_mtok, 0)
-                 + events.cache_read_tokens * COALESCE(pr.cache_read_usd_per_mtok, 0)
-                 + events.cache_write_5m_tokens * COALESCE(pr.cache_write_5m_multiplier, 0)
-                                                * COALESCE(pr.input_usd_per_mtok, 0)
-                 + events.cache_write_1h_tokens * COALESCE(pr.cache_write_1h_multiplier, 0)
-                                                * COALESCE(pr.input_usd_per_mtok, 0)
-                ) / 1000000.0
-            )                                              AS cost_usd,
+            SUM(",
+    );
+    builder.push(cost_sql::COST_TOTAL);
+    builder.push(
+        ")                                             AS cost_usd,
             SUM(CASE WHEN pr.id IS NULL AND events.model NOT LIKE '<%' THEN 1 ELSE 0 END)
                                                            AS events_missing_pricing,
+            SUM(",
+    );
+    builder.push(cost_sql::FAST_PREMIUM_UNSOURCED);
+    builder.push(
+        ")                                             AS events_fast_premium_unsourced,
             SUM(CASE WHEN events.model LIKE '<%' THEN 1 ELSE 0 END)
                                                            AS events_non_billable,
             SUM(CASE WHEN events.is_sidechain IS NULL THEN 1 ELSE 0 END)
@@ -117,21 +121,10 @@ pub async fn usage_cost_rows(
             MIN(events.occurred_at)                        AS first_event_at,
             MAX(events.occurred_at)                        AS last_event_at
            FROM events
-           JOIN sources ON sources.kind = events.source
-           LEFT JOIN model_aliases ma
-                  ON ma.provider = sources.provider
-                 AND ma.raw = events.model
-           LEFT JOIN pricing pr
-                  ON pr.provider = sources.provider
-                 AND pr.model = COALESCE(ma.canonical, events.model)
-                 AND pr.valid_from = (
-                     SELECT MAX(valid_from) FROM pricing
-                      WHERE provider = sources.provider
-                        AND model = COALESCE(ma.canonical, events.model)
-                        AND valid_from <= date(events.occurred_at)
-                 )
-          WHERE 1 = 1",
+           JOIN sources ON sources.kind = events.source",
     );
+    builder.push(cost_sql::PRICED_JOINS);
+    builder.push(" WHERE 1 = 1");
     if let Some(from) = filter.from {
         builder.push(" AND events.occurred_at >= ");
         builder.push_bind(from);
@@ -166,6 +159,7 @@ pub async fn usage_cost_rows(
                 cache_write_1h_tokens: row.try_get("cache_write_1h_tokens")?,
                 cost_usd: row.try_get("cost_usd")?,
                 events_missing_pricing: row.try_get("events_missing_pricing")?,
+                events_fast_premium_unsourced: row.try_get("events_fast_premium_unsourced")?,
                 events_non_billable: row.try_get("events_non_billable")?,
                 events_missing_captures: row.try_get("events_missing_captures")?,
                 first_event_at: row.try_get("first_event_at")?,
@@ -291,36 +285,18 @@ pub async fn session_latest_request(
     database: &Database,
     session_id: &str,
 ) -> Result<Option<LatestRequestRow>> {
-    let row = sqlx::query(
+    let sql = format!(
         "SELECT events.occurred_at AS occurred_at,
                 events.model       AS model,
                 events.input_tokens + events.cache_read_tokens
                     + events.cache_write_5m_tokens + events.cache_write_1h_tokens
                                    AS context_tokens,
                 events.output_tokens AS output_tokens,
-                (events.input_tokens * COALESCE(pr.input_usd_per_mtok, 0)
-                 + events.output_tokens * COALESCE(pr.output_usd_per_mtok, 0)
-                 + events.cache_read_tokens * COALESCE(pr.cache_read_usd_per_mtok, 0)
-                 + events.cache_write_5m_tokens * COALESCE(pr.cache_write_5m_multiplier, 0)
-                                                * COALESCE(pr.input_usd_per_mtok, 0)
-                 + events.cache_write_1h_tokens * COALESCE(pr.cache_write_1h_multiplier, 0)
-                                                * COALESCE(pr.input_usd_per_mtok, 0)
-                ) / 1000000.0      AS cost_usd,
+                {cost}      AS cost_usd,
                 pr.id IS NOT NULL  AS is_priced
            FROM events
            JOIN sources ON sources.kind = events.source
-           LEFT JOIN model_aliases ma
-                  ON ma.provider = sources.provider
-                 AND ma.raw = events.model
-           LEFT JOIN pricing pr
-                  ON pr.provider = sources.provider
-                 AND pr.model = COALESCE(ma.canonical, events.model)
-                 AND pr.valid_from = (
-                     SELECT MAX(valid_from) FROM pricing
-                      WHERE provider = sources.provider
-                        AND model = COALESCE(ma.canonical, events.model)
-                        AND valid_from <= date(events.occurred_at)
-                 )
+           {joins}
           WHERE events.id = (
                 SELECT id FROM events
                  WHERE session_id = ?
@@ -328,10 +304,13 @@ pub async fn session_latest_request(
                    AND model NOT LIKE '<%'
                  ORDER BY occurred_at DESC, id DESC
                  LIMIT 1)",
-    )
-    .bind(session_id)
-    .fetch_optional(database.pool())
-    .await?;
+        cost = cost_sql::COST_TOTAL,
+        joins = cost_sql::PRICED_JOINS,
+    );
+    let row = sqlx::query(&sql)
+        .bind(session_id)
+        .fetch_optional(database.pool())
+        .await?;
 
     row.map(|row| {
         Ok(LatestRequestRow {

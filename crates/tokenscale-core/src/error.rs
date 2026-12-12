@@ -17,6 +17,12 @@ pub enum CoreError {
 
     #[error("toml parse error: {0}")]
     TomlDeserialize(#[from] toml::de::Error),
+
+    /// A `[[providers.<p>.modifiers]]` entry in `pricing.toml` failed
+    /// validation (D18). Refusing to load is correct: a modifier that
+    /// matches nothing, or matches the wrong events, silently misprices.
+    #[error("pricing modifier invalid: {0}")]
+    InvalidPricingModifier(String),
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;

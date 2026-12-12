@@ -349,8 +349,8 @@ No source in `sources.md` addresses energy per token at higher output speed. The
 
 | Phase | Decisions | State |
 |---|---|---|
-| 1. Ingest correctness | D15, D16, D17, D20, D23 going forward, A10, D-R14 to D-R17 text | Built, tested, smoke-tested on a copy; not committed |
-| 2. Pricing | D18, D19 | Needs a sourced `valid_from` for every modifier row first, including a dated fast-mode rate for Opus 4.7 / 4.8 on 2026-06-02 |
+| 1. Ingest correctness | D15, D16, D17, D20, D23 going forward, A10, D-R14 to D-R17 text | v0.1.31, committed 2026-12-12 (`6cb934f`); not yet pushed or tagged |
+| 2. Pricing | D18, D19 | v0.1.32: built, tested, smoke-tested on a copy; not committed |
 | 3. Energy views | D-R11, D-R12, D-R13, D21, D22 | Not started; D-R13 adds a table |
 
 **Build-time refinements to phase 1:**
@@ -384,3 +384,34 @@ No source in `sources.md` addresses energy per token at higher output speed. The
 | `inference_geo` | `not_available` 56,159; `global` 56,119; empty 23,815; NULL 2,358 |
 | `fallback_credit` | `null` on 56,728 rows, absent on the rest; never a value |
 | `web_search_requests`, `web_fetch_requests` | 0 on all 117,959 rows that carry them |
+
+### Phase 2 (v0.1.32): D18 and D19
+
+**Sourcing.** Every modifier row has a dated statement for its `valid_from`, quoted in the row. Web archive snapshots were not used (the fetch tool refuses web.archive.org, and that was not worked around). The rate for the 139 fast events of 2026-06-02 is sourced for both models: Opus 4.8 at 10 / 50 (2x) from its launch post of 2026-05-28, and Opus 4.7 at 30 / 150 (6x) from the repo's 2026-05-18 capture of the pricing page, the same launch post ("three times cheaper than it was for previous models") and a dated third-party post. Rows not written, for want of a dated source: Mythos 5.2 fast mode; Opus 4.6 fast mode and US-only inference before 2026-05-18 (the February release-note entries were read only in summary); Claude Mythos Preview residency; batch (no ingest path records it).
+
+**Build-time refinements to D18, for the maintainer to confirm:**
+
+1. On disk, one entry lists several models (`models = [...]`) and the loader expands it to one row per model; the table is as signed off. This keeps the residency statement, which covers 15 models, to one entry.
+2. Two columns beyond the signed-off schema: `valid_from_source` (the dated statement, required) and `source_accessed_at` (named to match `pricing`, in place of `accessed_at`).
+3. US-only inference rows start 2026-05-18, the earliest verbatim statement, for all 15 models. For models launched later this is no constraint; for Opus 4.6, Sonnet 4.6 and Opus 4.7 a US-only request before that date would be priced at standard. None exists.
+4. Opus 4.6 and 4.7 fast rows have no end row: 4.7 fast requests return an error after removal on 2026-07-24, and 4.6 fast requests fell back to standard speed after its removal. The same holds for Opus 4.8 after 2026-11-30.
+5. `events_fast_premium_unsourced` reaches the budget connector (as a note) and the dashboard API (`eventsFastPremiumUnsourced`); the dashboard does not display it yet.
+6. D19 covers four SQL paths, not three: the budget connector's latest-request cost was a fourth copy. The connector's `model_rates` comparison stays at standard rates on purpose, since it compares models, not requests.
+
+**Tests:** 385 pass (378 before, 7 new). The agreement test prices a plain, a fast, a US-only, a fast and US-only, an over-100k Haiku 5.5, an exactly-100k Haiku 5.5, an unsourced fast and a pre-launch event through all four paths, against figures worked by hand. `cargo clippy --workspace --all-targets` adds no warning.
+
+**Real-database smoke (on the phase 1 copy, never the live file):**
+
+| Step | Result |
+|---|---|
+| Migration and sync | `pricing_modifiers` created; 22 rows (6 speed, 15 inference_geo, 1 prompt_tier); `quick_check` ok |
+| All-time list-price cost, same 138,600 events | $35,439.96 to $35,511.28 (+$71.32) |
+| Fast mode, Opus 4.7 (5 events) | $7.28 to $43.70 |
+| Fast mode, Opus 4.8 (134 events) | $34.51 to $69.02 |
+| `metered_fast_share` (connector) | $112.72; no unsourced-fast note |
+| Haiku 5.5 over 100k (21 events) | $0.10 to $0.50 |
+| `inference_geo = us` | 0 events; nothing moves |
+| Connector total against an independent SQL query | Equal to the cent |
+| Full-table cost query | 0.46 s to 0.68 s for 138,600 events |
+| Second run | Same totals, same 22 rows |
+
