@@ -23,7 +23,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokenscale_core::{Event, EventCaptures, FileSnapshot, ToolResult, ToolUse};
+use tokenscale_core::{
+    Event, EventCaptures, FileSnapshot, ReconciliationFlag, ToolResult, ToolUse, UsageExtras,
+};
 use tracing::debug;
 
 const SOURCE_KIND: &str = "claude_code";
@@ -334,11 +336,13 @@ struct AssistantUsage {
     #[serde(default)]
     cache_read_input_tokens: u64,
 
-    /// Total cache-creation tokens. When `cache_creation` (the structured
-    /// sub-object) is also present, the breakdown there is authoritative;
-    /// otherwise this total is attributed to 5-minute cache by convention.
+    /// Total cache-creation tokens. Authoritative since v0.1.31 (D17):
+    /// when the `cache_creation` breakdown disagrees with it, the total
+    /// is stored and split by the breakdown's proportions. Without a
+    /// breakdown it is attributed to 5-minute cache by convention.
+    /// `Option` so an absent key (breakdown only) is not read as zero.
     #[serde(default)]
-    cache_creation_input_tokens: u64,
+    cache_creation_input_tokens: Option<u64>,
 
     #[serde(default)]
     cache_creation: Option<CacheCreationBreakdown>,
@@ -350,6 +354,40 @@ struct AssistantUsage {
     service_tier: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     output_tokens_details: Option<OutputTokensDetails>,
+
+    /// v0.1.31 captures (D15), lenient: a surprise type costs the field,
+    /// never the line.
+    #[serde(default, deserialize_with = "lenient")]
+    inference_geo: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    server_tool_use: Option<ServerToolUse>,
+    /// Kept as raw JSON: only its length, its per-iteration token
+    /// counts (for reconciliation) and, when informative, its text are
+    /// used.
+    #[serde(default, deserialize_with = "lenient")]
+    iterations: Option<Vec<Value>>,
+    /// `Some(Value::Null)` when the key is present with `null`, `None`
+    /// when absent: presence is itself the observation.
+    #[serde(default, deserialize_with = "present")]
+    fallback_credit: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ServerToolUse {
+    #[serde(default, deserialize_with = "lenient")]
+    web_search_requests: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    web_fetch_requests: Option<u64>,
+}
+
+/// Deserialize a key whose presence matters, so `null` becomes
+/// `Some(Value::Null)` rather than `None`. Only called when the key is
+/// present; `default` covers absence.
+fn present<'de, D>(deserializer: D) -> std::result::Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -406,24 +444,53 @@ pub fn parse_captures(raw_line: &str) -> Option<EventCaptures> {
     }
 }
 
+/// What the v0.1.31 backfill takes from a stored raw line: the D15
+/// captures, plus the cache-write split under the D17 rule, which
+/// differs from the stored split exactly when the line carries the
+/// `breakdown_total_mismatch` flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageBackfill {
+    pub usage: UsageExtras,
+    pub cache_write_5m_tokens: u64,
+    pub cache_write_1h_tokens: u64,
+}
+
+/// Parse a stored raw JSONL line for the v0.1.31 backfill. `None` when
+/// the line is not a parseable assistant line.
+#[must_use]
+pub fn parse_usage_backfill(raw_line: &str) -> Option<UsageBackfill> {
+    match parse_line(raw_line, false) {
+        ParseOutcome::Records(records) => records.event.map(|event| UsageBackfill {
+            usage: event.usage,
+            cache_write_5m_tokens: event.cache_write_5m_tokens,
+            cache_write_1h_tokens: event.cache_write_1h_tokens,
+        }),
+        ParseOutcome::Skip | ParseOutcome::Malformed { .. } => None,
+    }
+}
+
 fn parse_assistant(
     assistant: AssistantPayload,
     raw_line: &str,
     capture_raw: bool,
 ) -> ParseOutcome {
-    let (cache_write_5m, cache_write_1h) = match assistant.message.usage.cache_creation {
-        Some(breakdown) => (
-            breakdown.ephemeral_5m_input_tokens,
-            breakdown.ephemeral_1h_input_tokens,
-        ),
-        None => {
-            // Older Claude Code versions don't break out the 5m/1h split.
-            // Attribute the total to 5m (the API's default cache class) so
-            // the totals reconcile, and log a per-line debug to help spot
-            // these in the wild.
-            (assistant.message.usage.cache_creation_input_tokens, 0)
-        }
+    let usage = &assistant.message.usage;
+    let mut flags: Vec<ReconciliationFlag> = Vec::new();
+    let (cache_write_5m, cache_write_1h) = split_cache_writes(
+        usage.cache_creation_input_tokens,
+        usage.cache_creation.as_ref(),
+        &mut flags,
+    );
+    let top_level = TokenCounts {
+        input: usage.input_tokens,
+        output: usage.output_tokens,
+        cache_read: usage.cache_read_input_tokens,
+        cache_creation: usage.cache_creation_input_tokens.unwrap_or(0),
     };
+    if let Some(iterations) = usage.iterations.as_deref() {
+        reconcile_iterations(top_level, iterations, &mut flags);
+    }
+    let usage_extras = usage_extras_of(usage, &flags);
 
     // v0.1.16: per-field debug-level log when the capture is missing.
     if assistant.uuid.is_none() {
@@ -466,6 +533,7 @@ fn parse_assistant(
             is_sidechain: assistant.is_sidechain,
             entrypoint: assistant.entrypoint,
         },
+        usage: usage_extras,
     };
 
     // Fall back to a content hash when the source did not give us a
@@ -491,6 +559,7 @@ fn parse_assistant(
             tool_uses.push(ToolUse {
                 tool_use_id: tu.id,
                 parent_event_uuid: parent_event_uuid.clone(),
+                request_id: event.request_id.clone(),
                 source: SOURCE_KIND.to_owned(),
                 tool_name: tu.name,
                 input_json,
@@ -593,6 +662,147 @@ fn parse_file_history_snapshot(payload: FileHistorySnapshotPayload) -> ParseOutc
     }))
 }
 
+/// The four top-level token counts the iteration check compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct TokenCounts {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_creation: u64,
+}
+
+impl TokenCounts {
+    fn is_zero(self) -> bool {
+        self == Self::default()
+    }
+
+    fn of_iteration(iteration: &Value) -> Self {
+        let field = |key: &str| iteration.get(key).and_then(Value::as_u64).unwrap_or(0);
+        Self {
+            input: field("input_tokens"),
+            output: field("output_tokens"),
+            cache_read: field("cache_read_input_tokens"),
+            cache_creation: field("cache_creation_input_tokens"),
+        }
+    }
+
+    fn plus(self, other: Self) -> Self {
+        Self {
+            input: self.input + other.input,
+            output: self.output + other.output,
+            cache_read: self.cache_read + other.cache_read,
+            cache_creation: self.cache_creation + other.cache_creation,
+        }
+    }
+}
+
+/// Split cache-creation tokens into the 5-minute and 1-hour classes
+/// (D17). The total is authoritative; the breakdown supplies only the
+/// proportions. Real data has the breakdown disagree with the total on
+/// model fallback (the breakdown is the first iteration's, the total
+/// the last's) and on a line whose top level is all zero.
+#[allow(clippy::similar_names)]
+fn split_cache_writes(
+    total: Option<u64>,
+    breakdown: Option<&CacheCreationBreakdown>,
+    flags: &mut Vec<ReconciliationFlag>,
+) -> (u64, u64) {
+    let Some(breakdown) = breakdown else {
+        // Older Claude Code versions don't break out the 5m/1h split.
+        // Attribute the total to 5m (the API's default cache class).
+        return (total.unwrap_or(0), 0);
+    };
+    let (five_minute, one_hour) = (
+        breakdown.ephemeral_5m_input_tokens,
+        breakdown.ephemeral_1h_input_tokens,
+    );
+    let Some(total) = total else {
+        // Breakdown without a total: nothing to disagree with.
+        return (five_minute, one_hour);
+    };
+    let breakdown_sum = five_minute + one_hour;
+    if breakdown_sum == total {
+        return (five_minute, one_hour);
+    }
+    flags.push(ReconciliationFlag::BreakdownTotalMismatch);
+    if breakdown_sum == 0 || one_hour == 0 {
+        return (total, 0);
+    }
+    if five_minute == 0 {
+        return (0, total);
+    }
+    // Both classes present: keep the breakdown's proportions. The
+    // product fits u128 for any u64 inputs.
+    let scaled_five_minute = u128::from(total) * u128::from(five_minute) / u128::from(breakdown_sum);
+    let scaled_five_minute = u64::try_from(scaled_five_minute).unwrap_or(total);
+    (scaled_five_minute, total - scaled_five_minute)
+}
+
+/// Compare the top-level counts with `usage.iterations` (D17).
+/// Iterations are never added to the totals: on model fallback the top
+/// level is the last iteration, and summing would count the prompt
+/// twice. Disagreement is flagged, not repaired.
+fn reconcile_iterations(
+    top_level: TokenCounts,
+    iterations: &[Value],
+    flags: &mut Vec<ReconciliationFlag>,
+) {
+    if iterations.is_empty() {
+        return;
+    }
+    let sum = iterations
+        .iter()
+        .map(TokenCounts::of_iteration)
+        .fold(TokenCounts::default(), TokenCounts::plus);
+    if sum == top_level {
+        return;
+    }
+    if top_level.is_zero() {
+        flags.push(ReconciliationFlag::TopZeroIterationsNonzero);
+    } else {
+        flags.push(ReconciliationFlag::TopNotIterationSum);
+    }
+}
+
+/// Assemble the D15 captures. `iterations_json` is kept only when it
+/// says something the token columns do not.
+fn usage_extras_of(usage: &AssistantUsage, flags: &[ReconciliationFlag]) -> UsageExtras {
+    let usage_reconciliation = (!flags.is_empty()).then(|| {
+        flags
+            .iter()
+            .map(|flag| flag.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    let iteration_count = usage
+        .iterations
+        .as_ref()
+        .map(|iterations| iterations.len() as u64);
+    let iterations_json = usage
+        .iterations
+        .as_ref()
+        .filter(|iterations| iterations.len() > 1 || !flags.is_empty())
+        .and_then(|iterations| serde_json::to_string(iterations).ok());
+    UsageExtras {
+        inference_geo: usage.inference_geo.clone(),
+        web_search_requests: usage
+            .server_tool_use
+            .as_ref()
+            .and_then(|server| server.web_search_requests),
+        web_fetch_requests: usage
+            .server_tool_use
+            .as_ref()
+            .and_then(|server| server.web_fetch_requests),
+        iteration_count,
+        usage_reconciliation,
+        iterations_json,
+        fallback_credit_json: usage
+            .fallback_credit
+            .as_ref()
+            .and_then(|value| serde_json::to_string(value).ok()),
+    }
+}
+
 /// Deterministic SHA-256 over the fields that uniquely identify an event
 /// when the source does not give us a request_id. The projection MUST be
 /// stable across releases: it goes into a unique index, so changing the
@@ -689,6 +899,141 @@ mod tests {
         assert!(a.content_hash.is_some());
         assert_eq!(a.content_hash, b.content_hash);
         assert_ne!(a.captures, b.captures);
+    }
+
+    // ------------------------------------------------------------------
+    // v0.1.31: usage captures (D15) and reconciliation (D17). Fixtures
+    // follow the shapes of real lines found in the 2026-12-12 sample.
+    // ------------------------------------------------------------------
+
+    /// A current-shape line: one iteration equal to the top level.
+    const USAGE_LINE: &str = r#"{"type":"assistant","timestamp":"2026-12-01T10:00:00.000Z","requestId":"req_u","uuid":"u-u","sessionId":"s","cwd":"/p","message":{"model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_u","name":"Read","input":{"file_path":"/p/a"}}],"usage":{"input_tokens":2,"cache_creation_input_tokens":500,"cache_read_input_tokens":90000,"output_tokens":300,"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0},"service_tier":"standard","cache_creation":{"ephemeral_1h_input_tokens":500,"ephemeral_5m_input_tokens":0},"inference_geo":"global","iterations":[{"input_tokens":2,"output_tokens":300,"cache_read_input_tokens":90000,"cache_creation_input_tokens":500,"type":"message"}],"speed":"standard","fallback_credit":null}}}"#;
+
+    /// Model fallback (req_011CePy9…, 2026-08-25): the top-level counts
+    /// are the last iteration's, the breakdown is the first's.
+    const FALLBACK_LINE: &str = r#"{"type":"assistant","timestamp":"2026-08-25T18:50:37.975Z","requestId":"req_fb","uuid":"u-fb","sessionId":"s","cwd":"/p","message":{"model":"claude-opus-4-8","content":[],"usage":{"input_tokens":3707,"cache_creation_input_tokens":823635,"cache_read_input_tokens":27476,"output_tokens":5374,"cache_creation":{"ephemeral_1h_input_tokens":13189,"ephemeral_5m_input_tokens":0},"inference_geo":"not_available","iterations":[{"input_tokens":3707,"output_tokens":654,"cache_read_input_tokens":922043,"cache_creation_input_tokens":13189,"type":"message","model":"claude-fable-5"},{"input_tokens":3707,"output_tokens":5374,"cache_read_input_tokens":27476,"cache_creation_input_tokens":823635,"type":"fallback_message","model":"claude-opus-4-8"}]}}}"#;
+
+    /// Top level all zero while the iteration carries the tokens
+    /// (req_011CezVZ…, 2026-09-13).
+    const ZERO_TOP_LINE: &str = r#"{"type":"assistant","timestamp":"2026-09-13T00:29:52.471Z","requestId":"req_zero","uuid":"u-zero","sessionId":"s","cwd":"/p","message":{"model":"claude-opus-5","content":[],"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":3330,"ephemeral_5m_input_tokens":0},"iterations":[{"input_tokens":32,"output_tokens":2510,"cache_read_input_tokens":962597,"cache_creation_input_tokens":3330,"type":"message"}],"fallback_credit":null}}}"#;
+
+    #[test]
+    fn usage_fields_are_captured_verbatim() {
+        let event = event_of(USAGE_LINE);
+        let usage = &event.usage;
+        assert_eq!(usage.inference_geo.as_deref(), Some("global"));
+        assert_eq!(usage.web_search_requests, Some(0));
+        assert_eq!(usage.web_fetch_requests, Some(0));
+        assert_eq!(usage.iteration_count, Some(1));
+        assert_eq!(usage.usage_reconciliation, None);
+        assert_eq!(usage.iterations_json, None, "a single consistent iteration says nothing new");
+        assert_eq!(usage.fallback_credit_json.as_deref(), Some("null"));
+        assert_eq!((event.cache_write_5m_tokens, event.cache_write_1h_tokens), (0, 500));
+    }
+
+    #[test]
+    fn the_fixture_inference_geo_is_read() {
+        assert_eq!(event_of(CAPTURES_LINE).usage.inference_geo.as_deref(), Some("global"));
+    }
+
+    #[test]
+    fn absent_usage_fields_are_none_and_fallback_credit_presence_is_kept() {
+        let old = event_of(ASSISTANT_LINE).usage;
+        assert!(old.is_empty());
+        let without_credit = USAGE_LINE.replace(r#","fallback_credit":null"#, "");
+        assert_eq!(event_of(&without_credit).usage.fallback_credit_json, None);
+        let with_value = USAGE_LINE.replace(r#""fallback_credit":null"#, r#""fallback_credit":{"amount":3}"#);
+        assert_eq!(
+            event_of(&with_value).usage.fallback_credit_json.as_deref(),
+            Some(r#"{"amount":3}"#)
+        );
+    }
+
+    #[test]
+    fn retyped_usage_fields_never_cost_the_event() {
+        let odd = USAGE_LINE
+            .replace(r#""inference_geo":"global""#, r#""inference_geo":7"#)
+            .replace(r#""server_tool_use":{"web_search_requests":0,"web_fetch_requests":0}"#, r#""server_tool_use":"none""#)
+            .replace(r#""iterations":[{"#, r#""iterations_was":[{"#);
+        let event = event_of(&odd);
+        assert_eq!(event.output_tokens, 300);
+        assert_eq!(event.usage.inference_geo, None);
+        assert_eq!(event.usage.web_search_requests, None);
+        assert_eq!(event.usage.iteration_count, None);
+    }
+
+    #[test]
+    fn fallback_line_stores_the_total_and_flags_both_disagreements() {
+        let event = event_of(FALLBACK_LINE);
+        // The total wins over the first iteration's breakdown (D17).
+        assert_eq!(event.cache_write_5m_tokens, 0);
+        assert_eq!(event.cache_write_1h_tokens, 823_635);
+        // Iterations are never added: the top level stays the last one.
+        assert_eq!(event.output_tokens, 5_374);
+        assert_eq!(event.cache_read_tokens, 27_476);
+        assert_eq!(
+            event.usage.usage_reconciliation.as_deref(),
+            Some("breakdown_total_mismatch,top_not_iteration_sum")
+        );
+        assert_eq!(event.usage.iteration_count, Some(2));
+        let kept: Value = serde_json::from_str(event.usage.iterations_json.as_deref().unwrap()).unwrap();
+        assert_eq!(kept[0]["model"], "claude-fable-5");
+        assert_eq!(kept[1]["type"], "fallback_message");
+    }
+
+    #[test]
+    fn zero_top_level_is_stored_as_reported_and_flagged() {
+        let event = event_of(ZERO_TOP_LINE);
+        assert_eq!(event.total_tokens(), 0, "the iteration is recorded, not added");
+        assert_eq!(
+            event.usage.usage_reconciliation.as_deref(),
+            Some("breakdown_total_mismatch,top_zero_iterations_nonzero")
+        );
+        assert!(event.usage.iterations_json.is_some());
+    }
+
+    #[test]
+    fn cache_write_split_keeps_proportions_when_both_classes_are_present() {
+        let mut flags = Vec::new();
+        let breakdown = CacheCreationBreakdown {
+            ephemeral_5m_input_tokens: 100,
+            ephemeral_1h_input_tokens: 300,
+        };
+        assert_eq!(split_cache_writes(Some(800), Some(&breakdown), &mut flags), (200, 600));
+        assert_eq!(flags, vec![ReconciliationFlag::BreakdownTotalMismatch]);
+
+        let mut flags = Vec::new();
+        assert_eq!(split_cache_writes(Some(400), Some(&breakdown), &mut flags), (100, 300));
+        assert!(flags.is_empty());
+        // A breakdown with no total to disagree with is taken as is.
+        assert_eq!(split_cache_writes(None, Some(&breakdown), &mut flags), (100, 300));
+        // No breakdown: the old convention, all 5-minute.
+        assert_eq!(split_cache_writes(Some(50), None, &mut flags), (50, 0));
+        assert!(flags.is_empty());
+    }
+
+    #[test]
+    fn tool_uses_carry_the_request_id() {
+        let ParseOutcome::Records(records) = parse_line(USAGE_LINE, false) else {
+            panic!("expected records");
+        };
+        assert_eq!(records.tool_uses.len(), 1);
+        assert_eq!(records.tool_uses[0].request_id.as_deref(), Some("req_u"));
+    }
+
+    #[test]
+    fn usage_fields_do_not_enter_the_content_hash() {
+        let without = r#"{"type":"assistant","timestamp":"2026-12-01T10:00:00.000Z","sessionId":"s","cwd":"/p","message":{"model":"m","usage":{"input_tokens":1,"output_tokens":2}}}"#;
+        let with = r#"{"type":"assistant","timestamp":"2026-12-01T10:00:00.000Z","sessionId":"s","cwd":"/p","message":{"model":"m","usage":{"input_tokens":1,"output_tokens":2,"inference_geo":"us","fallback_credit":null,"server_tool_use":{"web_search_requests":1,"web_fetch_requests":0}}}}"#;
+        assert_eq!(event_of(without).content_hash, event_of(with).content_hash);
+    }
+
+    #[test]
+    fn backfill_parse_returns_usage_and_the_corrected_split() {
+        let parsed = parse_usage_backfill(FALLBACK_LINE).unwrap();
+        assert_eq!(parsed.cache_write_1h_tokens, 823_635);
+        assert_eq!(parsed.usage.inference_geo.as_deref(), Some("not_available"));
+        assert_eq!(parse_usage_backfill(USER_LINE), None);
     }
 
     const USER_LINE: &str =

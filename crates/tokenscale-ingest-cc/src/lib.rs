@@ -27,7 +27,10 @@ mod scan;
 pub mod statusline;
 mod walker;
 
-pub use backfill::{backfill_captures, CapturesBackfillSummary, DEFAULT_BACKFILL_BATCH_SIZE};
+pub use backfill::{
+    backfill_captures, backfill_usage, CapturesBackfillSummary, UsageBackfillSummary,
+    DEFAULT_BACKFILL_BATCH_SIZE,
+};
 pub use error::{IngestError, Result};
 pub use parser::{parse_captures, parse_line, ParseOutcome};
 pub use scan::{run_scan, run_scan_multi, ScanSummary};

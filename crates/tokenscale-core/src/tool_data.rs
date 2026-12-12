@@ -39,7 +39,16 @@ pub struct ToolUse {
     /// per-message `uuid` (which lives on `Event.uuid`).
     pub tool_use_id: String,
     /// `Event.uuid` of the assistant turn that produced this tool_use.
+    /// Claude Code writes one line per content block, and the event row
+    /// keeps one line per request, so this matches an `events.uuid`
+    /// for only about a quarter of tool calls; `request_id` is the
+    /// reliable link.
     pub parent_event_uuid: String,
+    /// The assistant line's `requestId` (v0.1.31, D20). Joins to
+    /// `events.request_id` for every tool call of a request. `None`
+    /// on API-error lines and on rows ingested earlier whose
+    /// transcript is gone.
+    pub request_id: Option<String>,
     /// `events.source` — e.g. `"claude_code"`.
     pub source: String,
     /// Tool name as CC reports it — `Bash`, `Edit`, `Read`, `Write`,

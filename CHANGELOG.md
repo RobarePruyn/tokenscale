@@ -10,6 +10,25 @@ Newest releases on top. Unreleased changes accumulate under `## Unreleased`.
 
 ---
 
+## v0.1.31, 2026-12-12
+
+**Ingest correctness: final output counts, the cache-write total, and the usage fields that were dropped.** An outside review of the usage object, checked against real transcripts and the database, found the ingest losing tokens in two ways and dropping four usage fields. Decisions D15 to D23 and D-R11 to D-R17 are in `docs/roadmap-usage-schema-cost-energy.md`, all signed off 2026-12-12; this release carries phase 1 of them. Price modifiers (fast mode, US-only inference, the Haiku 5.5 long-prompt tier) are phase 2, and the energy-structure views are phase 3.
+
+- **Output counts are the final ones (D16).** Claude Code writes one transcript line per content block, each with a usage object, and an early line can carry a mid-stream output count. The first line scanned used to win, so some requests were stored with a fraction of their output (8 tokens where the request produced 2,661). A later line of the same request with a larger output count now replaces the stored counts, thinking count and payload. Run `tokenscale scan --rescan` once after upgrading: it rereads the transcripts still on disk and corrects what they cover. On the maintainer's database it corrected 12,437 requests, almost all from September 2026, adding 14.7M output tokens. With the D17 corrections below, all-time list-price cost rose $527.79 and IT energy 37.8 kWh. Requests whose transcript Claude Code has already deleted cannot be corrected.
+- **The cache-write total wins over its breakdown (D17).** When `cache_creation`'s 5-minute and 1-hour split disagrees with `cache_creation_input_tokens`, the total is stored, split in the breakdown's proportions. This happens on model fallback, where the breakdown belongs to the first attempt and the total to the last. `usage.iterations` is never added to the totals (on fallback the sum would count the prompt twice); disagreement is recorded in `usage_reconciliation`. On the maintainer's database: 12 requests flagged, 11 splits corrected, +661,624 1-hour write tokens.
+- **Four usage fields captured (D15):** `inference_geo` (verbatim: `global`, `us`, `not_available`, empty), `server_tool_use` search and fetch counts, `iterations` (count always; JSON only when it says more than the totals), and `fallback_credit` (raw JSON, not interpreted). `tokenscale backfill captures` now also fills these from stored payloads and applies D17 to existing rows, on a cursor of its own. Claude Code transcripts report zero server-side searches even when its WebSearch tool ran, so searches remain uncounted for Claude Code (see `methodology.md`, "Tool use").
+- **Tool calls know their request (D20).** `tool_uses.request_id`, set at ingest. The old link through `parent_event_uuid` reaches an event row for only about a quarter of tool calls. `scan --rescan` fills it for transcripts still on disk (106,814 of 155,851 on the maintainer's database).
+- **Tool results other than Bash are stored as length and hash (D23).** New results of every tool except Bash are stored with `content = ''`, their byte length, a SHA-256 and `content_elided = 1`. Bash output stays verbatim because commit extraction reads it. File contents from Read were most of `tool_results` (666 of 1,005 MiB on the maintainer's database). Existing rows are untouched; compacting them is a separate step.
+- **Docs.** `methodology.md` gains a tool-use boundary and notes on the output-to-input ratio and on fast mode. Two research requests filed (fast-mode energy, energy per server-side search). Factor file 0.9.1: one comment, no value change.
+
+**Schema: forward-only.** Migration `20261212000001_usage_extras` adds seven nullable columns to `events`, `request_id` and an index to `tool_uses`, and three columns to `tool_results` (two nullable, one defaulted to 0). It changes no existing value and has no down migration. A v0.1.30 or older binary refuses to open a migrated database (exit code 3). Back up first if you may need to go back.
+
+**After upgrading:** `tokenscale backfill captures`, then `tokenscale scan --rescan`. Both are resumable or idempotent, and both are safe beside a running `serve`.
+
+**Release gate (real-database smoke, on a copy):** migration applied in 67 ms on a 2.45 GB database with 138,451 events, `quick_check` ok before and after. `backfill captures` took 23 s; `scan --rescan` over 3,714 transcripts took 23 s. A second rescan and a second backfill changed nothing. All-time list-price cost moved from $34,901.22 to $35,429.75, of which $0.74 is nine events that arrived after the copy was made.
+
+---
+
 ## v0.1.30, 2026-12-07
 
 **Budget connector: readings you can trust the age of, and a second source that works outside the terminal.** The connector's first day of real use showed it reporting a two-day-old percentage as current, with a burn rate that was not one, and seeing almost none of the account's work because the VS Code extension has no status line. Decisions D13 and D14 and the build findings are in sections 3 and 10 of `docs/roadmap-budget-connector.md`.

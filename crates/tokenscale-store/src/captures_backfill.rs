@@ -11,7 +11,7 @@
 //! The cursor and its batch commit in one transaction, so an
 //! interrupted run resumes without redoing or skipping a row.
 
-use tokenscale_core::EventCaptures;
+use tokenscale_core::{EventCaptures, UsageExtras};
 
 use crate::error::Result;
 use crate::Database;
@@ -120,6 +120,132 @@ pub async fn apply_captures_backfill(
     Ok(rows_changed)
 }
 
+// ----------------------------------------------------------------------------
+// v0.1.31: usage-object captures (D15) and the cache-write rule (D17),
+// from the same stored payloads. A separate cursor, because the v0.1.27
+// cursor is already at the end of the table on every database that ran
+// that backfill. No NULL predicate: NULL is the correct outcome for a
+// line that predates the fields, so the cursor alone marks progress.
+// ----------------------------------------------------------------------------
+
+/// `_tokenscale_meta` key: highest `events.id` the usage backfill has
+/// passed.
+const META_USAGE_CURSOR: &str = "usage_backfill_through_id";
+
+/// One row's v0.1.31 backfill values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageBackfillUpdate {
+    pub event_id: i64,
+    pub usage: UsageExtras,
+    pub cache_write_5m_tokens: u64,
+    pub cache_write_1h_tokens: u64,
+}
+
+/// Rows changed by one batch of the usage backfill.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsageBackfillApplied {
+    /// Rows that received at least one usage capture.
+    pub rows_captured: u64,
+    /// Rows whose cache-write split changed under D17.
+    pub rows_cache_writes_corrected: u64,
+}
+
+/// Highest event id the usage backfill has processed; 0 before the
+/// first run.
+pub async fn usage_backfill_cursor(database: &Database) -> Result<i64> {
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT value FROM _tokenscale_meta WHERE key = ?")
+            .bind(META_USAGE_CURSOR)
+            .fetch_optional(database.pool())
+            .await?;
+    Ok(stored.and_then(|value| value.parse().ok()).unwrap_or(0))
+}
+
+/// Next batch of `(id, raw)` after `after_id`, up to and including
+/// `through_id`, for rows with a stored payload.
+pub async fn fetch_usage_backfill_batch(
+    database: &Database,
+    source: &str,
+    after_id: i64,
+    through_id: i64,
+    limit: i64,
+) -> Result<Vec<(i64, String)>> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, raw
+           FROM events
+          WHERE source = ? AND id > ? AND id <= ? AND raw IS NOT NULL
+          ORDER BY id
+          LIMIT ?",
+    )
+    .bind(source)
+    .bind(after_id)
+    .bind(through_id)
+    .bind(limit)
+    .fetch_all(database.pool())
+    .await?;
+    Ok(rows)
+}
+
+/// Write one batch of usage captures and cache-write corrections and
+/// advance the cursor, in one transaction.
+pub async fn apply_usage_backfill(
+    database: &Database,
+    updates: &[UsageBackfillUpdate],
+    cursor: i64,
+) -> Result<UsageBackfillApplied> {
+    let to_i64 = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+    let mut transaction = database.begin_write().await?;
+    let mut applied = UsageBackfillApplied::default();
+    for update in updates {
+        let corrected = sqlx::query(
+            "UPDATE events
+                SET cache_write_5m_tokens = ?, cache_write_1h_tokens = ?
+              WHERE id = ? AND (cache_write_5m_tokens <> ? OR cache_write_1h_tokens <> ?)",
+        )
+        .bind(to_i64(update.cache_write_5m_tokens))
+        .bind(to_i64(update.cache_write_1h_tokens))
+        .bind(update.event_id)
+        .bind(to_i64(update.cache_write_5m_tokens))
+        .bind(to_i64(update.cache_write_1h_tokens))
+        .execute(&mut *transaction)
+        .await?;
+        applied.rows_cache_writes_corrected += corrected.rows_affected();
+        if update.usage.is_empty() {
+            continue;
+        }
+        let usage = &update.usage;
+        let captured = sqlx::query(
+            "UPDATE events
+                SET inference_geo = ?, web_search_requests = ?, web_fetch_requests = ?,
+                    iteration_count = ?, usage_reconciliation = ?, iterations_json = ?,
+                    fallback_credit_json = ?
+              WHERE id = ?",
+        )
+        .bind(usage.inference_geo.as_deref())
+        .bind(usage.web_search_requests.map(to_i64))
+        .bind(usage.web_fetch_requests.map(to_i64))
+        .bind(usage.iteration_count.map(to_i64))
+        .bind(usage.usage_reconciliation.as_deref())
+        .bind(usage.iterations_json.as_deref())
+        .bind(usage.fallback_credit_json.as_deref())
+        .bind(update.event_id)
+        .execute(&mut *transaction)
+        .await?;
+        applied.rows_captured += captured.rows_affected();
+    }
+    sqlx::query(
+        "INSERT INTO _tokenscale_meta (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+    )
+    .bind(META_USAGE_CURSOR)
+    .bind(cursor.to_string())
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    Ok(applied)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,6 +273,7 @@ mod tests {
             git_branch: None,
             raw: raw.map(str::to_owned),
             captures,
+            usage: tokenscale_core::UsageExtras::default(),
         }
     }
 

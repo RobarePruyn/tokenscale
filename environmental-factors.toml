@@ -27,8 +27,12 @@
 
 schema_version = 1
 file_status = "production"
-file_version = "0.9"
-file_published = "2026-12-05"
+file_version = "0.9.1"
+file_published = "2026-12-12"
+# v0.9.1 (2026-12-12): comment only, no value change (A10 of
+# docs/roadmap-usage-schema-cost-energy.md). The [defaults] comment on
+# output_to_input_energy_ratio now says the key is informational and that
+# the rows carry their own ratio.
 # v0.9 (2026-12-05): Sweep #4 (research-log entry of the same date; decisions
 # D-R2 to D-R10, signed off 2026-12-05). No measurement of any Claude 4.x or
 # 5-generation model exists, so no current-generation input or output value
@@ -1159,4 +1163,9 @@ long_prompt_token_count_assumption = 11500    # Jegham et al. v6 long prompt = 1
 input_output_ratio_chat = 0.6                 # 60/40 for typical chat-style apps usage
 input_output_ratio_long_prompt = 0.4          # 40/60 for Jegham's "long prompt" definition (input-heavy but output substantial)
 input_output_ratio_reasoning = 0.3            # 30/70 for reasoning models like o3 (output-dominant due to internal CoT)
+# Informational: no computation reads output_to_input_energy_ratio. Each
+# model row carries its own ratio in its input and output values: 5.0x on
+# Opus, Fable and Mythos rows, 4.95x on Sonnet, 4.71x on Haiku 4.5 and 5.5,
+# about 10x on Haiku 3 and 3.5. Value kept as first written, since changing
+# it would need a source.
 output_to_input_energy_ratio = 4              # output tokens cost ~4-5x input tokens in compute energy (Couch + general LLM serving cost knowledge)

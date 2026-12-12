@@ -347,6 +347,7 @@ mod tests {
         ToolUse {
             tool_use_id: tool_use_id.to_owned(),
             parent_event_uuid: "parent-uuid".to_owned(),
+            request_id: None,
             source: "claude_code".to_owned(),
             tool_name: "Bash".to_owned(),
             input_json: serde_json::json!({ "command": command }).to_string(),

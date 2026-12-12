@@ -40,7 +40,7 @@ pub use billing::{
 pub use commit::{RecoverySource, SessionCommit};
 pub use cwd::{probe_git_toplevel, resolve_to_git_toplevel, GitProbe, GIT_PROBE_TIMEOUT};
 pub use error::{CoreError, Result};
-pub use event::{Event, EventCaptures, SourceKind};
+pub use event::{Event, EventCaptures, ReconciliationFlag, SourceKind, UsageExtras};
 pub use factors::{
     EnvironmentalFactorsFile, FactorDefaults, GridFactors, ModelFactors, ProviderFactors,
 };
@@ -80,6 +80,7 @@ mod tests {
             git_branch: None,
             raw: None,
             captures: crate::EventCaptures::default(),
+            usage: crate::UsageExtras::default(),
         }
     }
 

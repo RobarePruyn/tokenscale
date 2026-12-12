@@ -93,6 +93,79 @@ pub struct Event {
     /// object, matching the `events` columns.
     #[serde(default, flatten)]
     pub captures: EventCaptures,
+
+    /// Usage-object fields captured verbatim from v0.1.31 on (D15 of
+    /// `docs/roadmap-usage-schema-cost-energy.md`). Flattened for the
+    /// same reason as `captures`.
+    #[serde(default, flatten)]
+    pub usage: UsageExtras,
+}
+
+/// Fields of `message.usage` beyond the token counts, captured verbatim
+/// (D15) plus the parser's reconciliation outcome (D17). None of them
+/// changes a token count except through D17, which the reconciliation
+/// flags record.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageExtras {
+    /// `usage.inference_geo` as written: `global`, `us`,
+    /// `not_available`, or an empty string. `None` when the key is
+    /// absent. Only `us` carries a price modifier.
+    pub inference_geo: Option<String>,
+    /// `usage.server_tool_use.web_search_requests`. Claude Code writes
+    /// zero here even when its WebSearch tool ran (the search happens
+    /// in a request the transcript does not record).
+    pub web_search_requests: Option<u64>,
+    /// `usage.server_tool_use.web_fetch_requests`.
+    pub web_fetch_requests: Option<u64>,
+    /// Length of `usage.iterations`. `None` when absent or null.
+    pub iteration_count: Option<u64>,
+    /// Comma-separated reconciliation flags in a fixed order (see
+    /// [`ReconciliationFlag`]); `None` when the usage object is
+    /// internally consistent.
+    pub usage_reconciliation: Option<String>,
+    /// `usage.iterations` as JSON text, kept only when it carries
+    /// information the token columns do not: more than one iteration,
+    /// or any reconciliation flag.
+    pub iterations_json: Option<String>,
+    /// `usage.fallback_credit` as JSON text when the key is present,
+    /// `null` included. Undocumented upstream; not interpreted.
+    pub fallback_credit_json: Option<String>,
+}
+
+impl UsageExtras {
+    /// True when no field was captured: an older Claude Code line.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The parser's checks on one usage object (D17). The stored names are
+/// the `as_str` values, joined with commas in declaration order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconciliationFlag {
+    /// `cache_creation.ephemeral_5m + ephemeral_1h` differs from
+    /// `cache_creation_input_tokens`. The total was stored, split by
+    /// the breakdown's proportions.
+    BreakdownTotalMismatch,
+    /// Every top-level token count is zero while an iteration carries
+    /// tokens. Stored as reported (zero); not repaired.
+    TopZeroIterationsNonzero,
+    /// The top-level counts are not the sum of the iterations (seen on
+    /// model fallback, where the top level is the last iteration).
+    /// Iterations are never added to the totals.
+    TopNotIterationSum,
+}
+
+impl ReconciliationFlag {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BreakdownTotalMismatch => "breakdown_total_mismatch",
+            Self::TopZeroIterationsNonzero => "top_zero_iterations_nonzero",
+            Self::TopNotIterationSum => "top_not_iteration_sum",
+        }
+    }
 }
 
 /// Per-request metadata captured from Claude Code JSONL (v0.1.27, D3 of

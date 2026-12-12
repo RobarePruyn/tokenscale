@@ -6,9 +6,15 @@ Newest entries appear at the top.
 
 ---
 
+## 2026-12-12: factor file 0.9.1, comment only
+
+Not a sweep. An outside review (2026-12-11) found the `[defaults]` key `output_to_input_energy_ratio = 4` at odds with this log's "5x" for the file (Sweep #4, finding 4). No code reads the key; the rows carry their own ratios (5.0x Opus and Fable, 4.95x Sonnet, 4.71x Haiku 4.5 and 5.5). The comment now says so. No value changed. Recorded as A10 in `docs/roadmap-usage-schema-cost-energy.md`, which also records D-R11 to D-R17 (energy-model structure), signed off 2026-12-12.
+
+---
+
 ## 2026-12-05: Sweep #4, quarterly review (measurements, serving mix, eGRID, disclosures, tokenizer, literature)
 
-Status: research complete. The maintainer signed off D-R2 to D-R10 on 2026-12-05, all as recommended, and they were applied the same day: `environmental-factors.toml` 0.8 to 0.9, `pricing.toml` 1.5 to 1.6. Not yet released. The heading uses a colon where earlier entries used a dash, per the house rule on dashes.
+Status: research complete. The maintainer signed off D-R2 to D-R10 on 2026-12-05, all as recommended, and they were applied the same day: `environmental-factors.toml` 0.8 to 0.9, `pricing.toml` 1.5 to 1.6. Released in v0.1.27. The heading uses a colon where earlier entries used a dash, per the house rule on dashes.
 
 ### Question
 

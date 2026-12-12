@@ -60,6 +60,10 @@ energy_wh = Σ (tokens_of_type × wh_per_mtok_of_type) / 1_000_000
 
 See [`sources.md`](sources.md) C.7 to C.9 and the open question in [`request-for-research.md`](request-for-research.md).
 
+**The output-to-input ratio and the cache values are coupled** (D-R14, 2026-12-12). The cache values are defined as multiples of the input value, so a revised output-to-input ratio would affect Claude Code numbers very differently depending on which value it moved. If the input value stays fixed, only the output term moves, and output is 5 to 17 percent of Claude Code energy: the ratio barely matters there. If the output value stays fixed and input falls, every cache value falls with it, and the ratio then governs about 90 percent of the total. For chat-shaped traffic with no caching, input is about 23 percent of energy at the current 5x and would be under 5 percent at the 32x to 103x measured at low batch sizes. Any future change to the ratio has to state which value it holds fixed.
+
+**Fast mode** (D-R15). Fast-mode requests get the same energy factor as standard ones. No source covers energy per token at higher output speed, so the effect is unknown, not zero; it is an open research question.
+
 A null `wh_per_mtok_*` for any token type contributes zero — the math still produces a partial answer rather than refusing to compute. The dashboard separately surfaces "models without factors" so users know when a column is missing.
 
 ### Where the per-model rates come from
@@ -188,6 +192,17 @@ The dashboard cannot see, and never will see without external action, usage from
 The **cost** of those products is captured via imported billing data (Stripe CSV today; Anthropic Admin API once they expose individual-account access). The **token-level detail** is not. The dashboard footnote under the chart names this explicitly so users don't think their data is being silently dropped.
 
 This is not a tokenscale limitation; it's the current state of every major consumer LLM product's privacy model. If/when Anthropic (or any consumer provider) ships a per-user usage feed, integrating it is purely additive — a new ingest source row in the `sources` table and a new ingest crate.
+
+---
+
+## Tool use: what is and is not counted
+
+(D-R17, 2026-12-12.)
+
+- **Counted:** every model token a request reports, including the tokens Claude writes to call a tool and the tool results it reads back as input or cache.
+- **Not counted, provider side:** execution of server-side tools at the provider: the search backend, fetches made by the provider, code-execution containers. No sourced energy figure exists for these. For Claude Code, server-side searches do not appear in transcript usage at all: transcripts report zero searches even where the WebSearch tool ran.
+- **Not counted, by boundary:** client-side tool execution on your machine (shell commands, builds and tests, file reads, browsers, MCP servers and the services they call). That is your own electricity and those services' footprint, not inference.
+- **Not counted, not visible:** any model request Claude Code makes that its transcript does not record.
 
 ---
 

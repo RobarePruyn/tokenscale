@@ -18,6 +18,7 @@
 //! the scoping doc §4.
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokenscale_core::{FileSnapshot, ToolResult, ToolUse};
 use tracing::debug;
 
@@ -33,20 +34,44 @@ pub struct ToolDataInsertSummary {
     pub tool_uses_inserted: usize,
     pub tool_results_inserted: usize,
     pub file_snapshots_inserted: usize,
+    /// v0.1.31 (D20): existing `tool_uses` rows that gained a
+    /// `request_id` on this pass (a rescan of a transcript ingested
+    /// before the column existed).
+    pub tool_uses_linked: usize,
+    /// v0.1.31 (D23): results stored as length and hash only.
+    pub tool_results_elided: usize,
 }
 
 const INSERT_TOOL_USE_SQL: &str = "
     INSERT OR IGNORE INTO tool_uses (
         tool_use_id, parent_event_uuid, source, tool_name,
-        input_json, occurred_at, session_id, project_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        input_json, occurred_at, session_id, project_id, request_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ";
+
+/// D20: a row ingested before v0.1.31 gains its request id when its
+/// transcript is scanned again. Never overwrites a stored value.
+const LINK_TOOL_USE_REQUEST_SQL: &str = "
+    UPDATE tool_uses SET request_id = ?
+     WHERE source = ? AND tool_use_id = ? AND request_id IS NULL
+";
+
+/// D23: the tool a result belongs to. The tool_use is inserted earlier
+/// in the same transaction when both are in one transcript.
+const TOOL_NAME_OF_SQL: &str =
+    "SELECT tool_name FROM tool_uses WHERE source = ? AND tool_use_id = ? LIMIT 1";
+
+/// D23: results of these tools are stored verbatim. Bash output is read
+/// by commit extraction (`commit_extract::extract_sha`), including a
+/// full reread whenever the extraction rules change.
+const VERBATIM_RESULT_TOOLS: &[&str] = &["Bash"];
 
 const INSERT_TOOL_RESULT_SQL: &str = "
     INSERT OR IGNORE INTO tool_results (
         tool_use_id, parent_event_uuid, source, content,
-        occurred_at, session_id
-    ) VALUES (?, ?, ?, ?, ?, ?)
+        occurred_at, session_id,
+        content_bytes, content_sha256, content_elided
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ";
 
 const INSERT_FILE_SNAPSHOT_SQL: &str = "
@@ -82,25 +107,50 @@ pub async fn insert_tool_data(
             .bind(tu.occurred_at)
             .bind(tu.session_id.as_deref())
             .bind(tu.project_id.as_deref())
+            .bind(tu.request_id.as_deref())
             .execute(&mut *transaction)
             .await?;
         if result.rows_affected() > 0 {
             summary.tool_uses_inserted += 1;
+        } else if let Some(request_id) = tu.request_id.as_deref() {
+            let linked = sqlx::query(LINK_TOOL_USE_REQUEST_SQL)
+                .bind(request_id)
+                .bind(&tu.source)
+                .bind(&tu.tool_use_id)
+                .execute(&mut *transaction)
+                .await?;
+            if linked.rows_affected() > 0 {
+                summary.tool_uses_linked += 1;
+            }
         }
     }
 
     for tr in tool_results {
+        let tool_name: Option<(String,)> = sqlx::query_as(TOOL_NAME_OF_SQL)
+            .bind(&tr.source)
+            .bind(&tr.tool_use_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let elide = tool_name
+            .is_some_and(|(name,)| !VERBATIM_RESULT_TOOLS.contains(&name.as_str()));
+        let stored_content = if elide { "" } else { tr.content.as_str() };
         let result = sqlx::query(INSERT_TOOL_RESULT_SQL)
             .bind(&tr.tool_use_id)
             .bind(&tr.parent_event_uuid)
             .bind(&tr.source)
-            .bind(&tr.content)
+            .bind(stored_content)
             .bind(tr.occurred_at)
             .bind(tr.session_id.as_deref())
+            .bind(i64::try_from(tr.content.len()).unwrap_or(i64::MAX))
+            .bind(hex::encode(Sha256::digest(tr.content.as_bytes())))
+            .bind(i64::from(elide))
             .execute(&mut *transaction)
             .await?;
         if result.rows_affected() > 0 {
             summary.tool_results_inserted += 1;
+            if elide {
+                summary.tool_results_elided += 1;
+            }
         }
     }
 
@@ -313,6 +363,7 @@ mod tests {
         ToolUse {
             tool_use_id: tool_use_id.to_owned(),
             parent_event_uuid: "parent-uuid".to_owned(),
+            request_id: None,
             source: "claude_code".to_owned(),
             tool_name: tool_name.to_owned(),
             input_json: r#"{"command":"ls","description":"list"}"#.to_owned(),
@@ -517,6 +568,7 @@ source_accessed_at = "2026-05-24"
             git_branch: None,
             raw: None,
             captures: tokenscale_core::EventCaptures::default(),
+            usage: tokenscale_core::UsageExtras::default(),
         };
         insert_events(&db, std::slice::from_ref(&event)).await.unwrap();
 
@@ -606,5 +658,77 @@ source_accessed_at = "2026-05-24"
             .collect();
         assert!(file_paths.contains(&"/repo/foo.rs"));
         assert!(file_paths.contains(&"/repo/new.rs"));
+    }
+
+    /// D23 (v0.1.31): Bash results and results of unknown calls are kept
+    /// verbatim; every other tool's result is kept as length and hash.
+    #[tokio::test]
+    async fn non_bash_results_are_stored_as_length_and_hash() {
+        let database = Database::open_in_memory_for_tests().await.unwrap();
+        let summary = insert_tool_data(
+            &database,
+            &[
+                fixture_tool_use("toolu_bash", "Bash", "s1"),
+                fixture_tool_use("toolu_read", "Read", "s1"),
+            ],
+            &[
+                fixture_tool_result("toolu_bash", "s1", "[main abc1234] msg"),
+                fixture_tool_result("toolu_read", "s1", "file contents"),
+                fixture_tool_result("toolu_orphan", "s1", "no call seen"),
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.tool_results_inserted, 3);
+        assert_eq!(summary.tool_results_elided, 1);
+
+        let rows: Vec<(String, String, i64, String, i64)> = sqlx::query_as(
+            "SELECT tool_use_id, content, content_bytes, content_sha256, content_elided
+               FROM tool_results ORDER BY tool_use_id",
+        )
+        .fetch_all(database.pool())
+        .await
+        .unwrap();
+        let sha = |text: &str| hex::encode(Sha256::digest(text.as_bytes()));
+        assert_eq!(
+            rows,
+            vec![
+                ("toolu_bash".to_owned(), "[main abc1234] msg".to_owned(), 18, sha("[main abc1234] msg"), 0),
+                ("toolu_orphan".to_owned(), "no call seen".to_owned(), 12, sha("no call seen"), 0),
+                ("toolu_read".to_owned(), String::new(), 13, sha("file contents"), 1),
+            ]
+        );
+    }
+
+    /// D20 (v0.1.31): a tool call ingested before the column existed
+    /// gains its request id on a rescan, and a stored id is never
+    /// overwritten.
+    #[tokio::test]
+    async fn a_rescan_links_tool_calls_to_their_request() {
+        let database = Database::open_in_memory_for_tests().await.unwrap();
+        let old = fixture_tool_use("toolu_1", "Bash", "s1");
+        insert_tool_data(&database, std::slice::from_ref(&old), &[], &[]).await.unwrap();
+
+        let rescanned = ToolUse {
+            request_id: Some("req_1".to_owned()),
+            ..old.clone()
+        };
+        let summary = insert_tool_data(&database, &[rescanned], &[], &[]).await.unwrap();
+        assert_eq!(summary.tool_uses_inserted, 0);
+        assert_eq!(summary.tool_uses_linked, 1);
+
+        let other = ToolUse {
+            request_id: Some("req_other".to_owned()),
+            ..old
+        };
+        let summary = insert_tool_data(&database, &[other], &[], &[]).await.unwrap();
+        assert_eq!(summary.tool_uses_linked, 0);
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT request_id FROM tool_uses WHERE tool_use_id = 'toolu_1'")
+                .fetch_one(database.pool())
+                .await
+                .unwrap();
+        assert_eq!(stored.as_deref(), Some("req_1"));
     }
 }

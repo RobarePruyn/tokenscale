@@ -533,6 +533,7 @@ mod tests {
             git_branch: None,
             raw: None,
             captures: tokenscale_core::EventCaptures::default(),
+            usage: tokenscale_core::UsageExtras::default(),
         }
     }
 
@@ -656,6 +657,7 @@ mod tests {
             git_branch: None,
             raw: None,
             captures: tokenscale_core::EventCaptures::default(),
+            usage: tokenscale_core::UsageExtras::default(),
         };
         insert_events(
             &database,
@@ -738,6 +740,7 @@ mod tests {
             git_branch: None,
             raw: None,
             captures: tokenscale_core::EventCaptures::default(),
+            usage: tokenscale_core::UsageExtras::default(),
         };
         // 2026-04-20 is a Monday, 21 = Tue, 22 = Wed — all same ISO week.
         insert_events(
@@ -791,6 +794,7 @@ mod tests {
             git_branch: None,
             raw: None,
             captures: tokenscale_core::EventCaptures::default(),
+            usage: tokenscale_core::UsageExtras::default(),
         };
         insert_events(
             &database,
@@ -845,6 +849,7 @@ mod tests {
             git_branch: None,
             raw: None,
             captures: tokenscale_core::EventCaptures::default(),
+            usage: tokenscale_core::UsageExtras::default(),
         };
         insert_events(
             &database,

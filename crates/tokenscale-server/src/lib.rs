@@ -294,6 +294,7 @@ fallback_pue = 1.15
             git_branch: None,
             raw: None,
             captures: tokenscale_core::EventCaptures::default(),
+            usage: tokenscale_core::UsageExtras::default(),
         };
         insert_events(
             &database,
@@ -379,6 +380,7 @@ fallback_pue = 1.15
             git_branch: None,
             raw: None,
             captures: tokenscale_core::EventCaptures::default(),
+            usage: tokenscale_core::UsageExtras::default(),
             }],
         )
         .await
@@ -636,6 +638,7 @@ fallback_pue = 1.15
             git_branch: None,
             raw: None,
             captures: tokenscale_core::EventCaptures::default(),
+            usage: tokenscale_core::UsageExtras::default(),
         };
         insert_events(
             &database,
@@ -694,6 +697,7 @@ fallback_pue = 1.15
             git_branch: None,
             raw: None,
             captures: tokenscale_core::EventCaptures::default(),
+            usage: tokenscale_core::UsageExtras::default(),
         };
         insert_events(
             &database,
@@ -773,6 +777,7 @@ fallback_pue = 1.15
             git_branch: None,
             raw: None,
             captures: tokenscale_core::EventCaptures::default(),
+            usage: tokenscale_core::UsageExtras::default(),
             }],
         )
         .await
@@ -878,6 +883,7 @@ fallback_wue_l_per_kwh = 0.15
             git_branch: None,
             raw: None,
             captures: tokenscale_core::EventCaptures::default(),
+            usage: tokenscale_core::UsageExtras::default(),
             }],
         )
         .await
@@ -956,6 +962,7 @@ fallback_wue_l_per_kwh = 0.15
             git_branch: None,
             raw: None,
             captures: tokenscale_core::EventCaptures::default(),
+            usage: tokenscale_core::UsageExtras::default(),
             }],
         )
         .await

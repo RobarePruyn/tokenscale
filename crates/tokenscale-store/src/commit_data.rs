@@ -314,6 +314,7 @@ fn extract_commits(
         let tu = ToolUse {
             tool_use_id,
             parent_event_uuid,
+            request_id: None,
             source: source.to_owned(),
             tool_name,
             input_json,
@@ -487,6 +488,7 @@ mod tests {
         ToolUse {
             tool_use_id: tool_use_id.to_owned(),
             parent_event_uuid: "parent-uuid".to_owned(),
+            request_id: None,
             source: "claude_code".to_owned(),
             tool_name: "Bash".to_owned(),
             input_json: serde_json::json!({ "command": command }).to_string(),
@@ -927,6 +929,7 @@ source_accessed_at = "2026-05-24"
             git_branch: None,
             raw: None,
             captures: tokenscale_core::EventCaptures::default(),
+            usage: tokenscale_core::UsageExtras::default(),
         };
         insert_events(&db, std::slice::from_ref(&event)).await.unwrap();
 

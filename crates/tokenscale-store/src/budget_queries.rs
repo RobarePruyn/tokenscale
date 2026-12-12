@@ -428,6 +428,7 @@ source_accessed_at = "2026-12-05"
                 speed: speed.map(str::to_owned),
                 ..EventCaptures::default()
             },
+            usage: tokenscale_core::UsageExtras::default(),
         }
     }
 

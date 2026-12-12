@@ -29,6 +29,10 @@ pub struct InsertSummary {
     /// here — `skipped_duplicate` increments only via INSERT OR IGNORE's
     /// `rows_affected = 0` path.)
     pub skipped_duplicate: usize,
+    /// v0.1.31 (D16): duplicates that carried a larger output count
+    /// than the stored row and replaced its token counts. Counted
+    /// within `skipped_duplicate` as well.
+    pub corrected_partial: usize,
     /// v0.1.16: indices (into the input `events` slice) of events that
     /// were skipped due to a uuid collision detected by the pre-check.
     /// Caller uses these to emit per-event warning logs with whatever
@@ -61,8 +65,33 @@ const INSERT_SQL: &str = "
         uuid, parent_uuid, git_branch,
         raw,
         effort, speed, service_tier, requested_model,
-        thinking_tokens, is_sidechain, entrypoint
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        thinking_tokens, is_sidechain, entrypoint,
+        inference_geo, web_search_requests, web_fetch_requests,
+        iteration_count, usage_reconciliation, iterations_json,
+        fallback_credit_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+              ?, ?, ?, ?, ?, ?, ?)
+";
+
+/// D16 (v0.1.31): Claude Code writes one line per content block, each
+/// with a usage object, and an early line can carry a mid-stream
+/// `output_tokens`. The first line scanned is inserted; a later line of
+/// the same request with a larger output count replaces the token
+/// counts, the thinking count and the stored payload. The model must
+/// match, so an error line sharing the request id (`<synthetic>`, all
+/// zeros) can never win. Monotonic in output_tokens, so rescans are
+/// idempotent.
+const CORRECT_PARTIAL_SQL: &str = "
+    UPDATE events
+       SET input_tokens          = ?,
+           output_tokens         = ?,
+           cache_read_tokens     = ?,
+           cache_write_5m_tokens = ?,
+           cache_write_1h_tokens = ?,
+           thinking_tokens       = COALESCE(?, thinking_tokens),
+           raw                   = COALESCE(?, raw)
+     WHERE source = ? AND request_id = ? AND model = ?
+       AND output_tokens < ?
 ";
 
 /// v0.1.16 pre-check: lookup by (source, uuid) and return the
@@ -158,11 +187,37 @@ pub async fn insert_events(database: &Database, events: &[Event]) -> Result<Inse
             )
             .bind(event.captures.is_sidechain)
             .bind(event.captures.entrypoint.as_deref())
+            .bind(event.usage.inference_geo.as_deref())
+            .bind(event.usage.web_search_requests.map(saturating_i64))
+            .bind(event.usage.web_fetch_requests.map(saturating_i64))
+            .bind(event.usage.iteration_count.map(saturating_i64))
+            .bind(event.usage.usage_reconciliation.as_deref())
+            .bind(event.usage.iterations_json.as_deref())
+            .bind(event.usage.fallback_credit_json.as_deref())
             .execute(&mut *transaction)
             .await?;
 
         if result.rows_affected() == 0 {
             summary.skipped_duplicate += 1;
+            if let Some(request_id) = event.request_id.as_deref() {
+                let corrected = sqlx::query(CORRECT_PARTIAL_SQL)
+                    .bind(saturating_i64(event.input_tokens))
+                    .bind(saturating_i64(event.output_tokens))
+                    .bind(saturating_i64(event.cache_read_tokens))
+                    .bind(saturating_i64(event.cache_write_5m_tokens))
+                    .bind(saturating_i64(event.cache_write_1h_tokens))
+                    .bind(event.captures.thinking_tokens.map(saturating_i64))
+                    .bind(event.raw.as_deref())
+                    .bind(&event.source)
+                    .bind(request_id)
+                    .bind(&event.model)
+                    .bind(saturating_i64(event.output_tokens))
+                    .execute(&mut *transaction)
+                    .await?;
+                if corrected.rows_affected() > 0 {
+                    summary.corrected_partial += 1;
+                }
+            }
         } else {
             summary.inserted += 1;
         }
@@ -177,6 +232,10 @@ pub async fn insert_events(database: &Database, events: &[Event]) -> Result<Inse
         "insert_events committed"
     );
     Ok(summary)
+}
+
+fn saturating_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 /// Total event count. Convenience for smoke tests and the `health` endpoint.

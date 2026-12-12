@@ -10,6 +10,28 @@ Format: each entry has a status, the question, why it matters, what good answers
 
 ## Open
 
+### Energy per token in fast mode
+
+**Status**: Open (filed 2026-12-12, D-R15).
+
+**Question**: Does a token served in fast mode (up to 2.5x higher output tokens per second, priced at 2x) cost more energy than one served at standard speed, and by how much?
+
+**Why it matters**: tokenscale gives fast-mode events the standard energy factor, because no source in `sources.md` addresses energy at higher output speed. Anthropic does not say how fast mode is served. If it runs at smaller batch sizes, energy per token would rise; the size of the effect is unknown.
+
+**What good answers look like**: a first-party statement on how fast mode is served; or a measurement of energy per output token against tokens per second on production-style serving, covering batch size and speculative decoding.
+
+**Starting points (leads, not yet read for this question)**: arXiv 2504.17674 (energy of inference optimizations, including speculative decoding); arXiv 2601.22362 (quantization, batching and serving strategies).
+
+### Energy per server-side web search
+
+**Status**: Open (filed 2026-12-12, D-R16).
+
+**Question**: What is the energy of one server-side web search (the search backend, excluding the model tokens that read its results)?
+
+**Why it matters**: The workload view (D21) wants a reference line for a web search, and the tool boundary (`methodology.md`) excludes search-backend energy for want of a figure. The commonly cited 0.3 Wh per Google search comes from Google's 2009 blog post: over 17 years old, for a different system, and not a source this project can cite as current. No reference line is shown until this is answered. Claude Code transcripts report zero server-side searches even when the WebSearch tool ran (1,206 calls on the maintainer's data), so the count of searches is itself a lower bound.
+
+**What good answers look like**: a dated first-party or peer-reviewed per-query energy figure for a production search engine, with its boundary stated (index serving only, or including crawling and indexing amortized).
+
 ### Prompt-length-tiered pricing (Haiku 5.5)
 
 **Status**: Open (filed 2026-10-07; implementation tracked as Issue #11).
@@ -18,6 +40,8 @@ Format: each entry has a status, the question, why it matters, what good answers
 
 **Why it matters**: the pricing schema has one rate per (provider, model, valid_from). v0.1.23 ships the under-100k tier only, so long-context Haiku 5.5 requests are underpriced 5x. We already record per-event input and cache token counts, so the tier is computable; the open questions are representation (second rate set on the row vs a tier table) and whether Anthropic's threshold counts cached tokens as part of the prompt.
 
+
+**Decision**: D18 (`roadmap-usage-schema-cost-energy.md`, signed off 2026-12-12): a time-anchored `prompt_tier` modifier row, not a second rate set. The pricing page settles the threshold question: the prompt "counts all of its input tokens, including cache reads and cache writes", and a request over it "pays the higher prices even when part of its prompt is a cache hit". Open until D18 ships.
 ---
 
 ### Claude serving-mix apportionment (AWS vs Google TPU vs SpaceX Colossus vs others)
@@ -54,7 +78,7 @@ Format: each entry has a status, the question, why it matters, what good answers
 
 **Question**: What do cached-prefix reads and cache writes actually cost in energy, relative to uncached input, at production scale and at agentic context lengths?
 
-**Why it matters**: The file sets cache reads to 0.1x input and cache writes to 1.25x (5-minute) and 2.0x (1-hour) input. All three ratios are copied from price multipliers. On the maintainer's usage they carry 91 percent of reported energy (cache reads 59 percent, cache writes 32 percent), so they outweigh every model-level estimate in the file. The per-row uncertainty band does not cover this.
+**Why it matters**: At filing the file set cache reads to 0.1x input and cache writes to 1.25x (5-minute) and 2.0x (1-hour) input, all three copied from price multipliers. D-R3 has since set the 1-hour value equal to the 5-minute value. On the maintainer's usage they carry 91 percent of reported energy (cache reads 59 percent, cache writes 32 percent), so they outweigh every model-level estimate in the file. The per-row uncertainty band does not cover this.
 
 **Where Sweep #4 left it** (citations in `sources.md` C.7 to C.9):
 

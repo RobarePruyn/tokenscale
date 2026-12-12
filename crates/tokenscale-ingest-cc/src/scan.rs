@@ -68,6 +68,13 @@ pub struct ScanSummary {
     /// tool_use_id) UNIQUE index dedups via INSERT OR IGNORE, same
     /// posture as the other tool tables).
     pub session_commits_inserted: usize,
+    /// v0.1.31 (D16): stored events whose partial output count was
+    /// replaced by a later line of the same request.
+    pub events_corrected: usize,
+    /// v0.1.31 (D20): existing tool calls that gained a request id.
+    pub tool_uses_linked: usize,
+    /// v0.1.31 (D23): new tool results stored as length and hash only.
+    pub tool_results_elided: usize,
     pub lines_skipped: usize,
     pub lines_malformed: usize,
 }
@@ -133,6 +140,9 @@ async fn run_scan_over_files(
                 summary.tool_uses_inserted += file_summary.tool_uses_inserted;
                 summary.tool_results_inserted += file_summary.tool_results_inserted;
                 summary.file_snapshots_inserted += file_summary.file_snapshots_inserted;
+                summary.events_corrected += file_summary.events_corrected;
+                summary.tool_uses_linked += file_summary.tool_uses_linked;
+                summary.tool_results_elided += file_summary.tool_results_elided;
                 summary.lines_skipped += file_summary.lines_skipped;
                 summary.lines_malformed += file_summary.lines_malformed;
             }
@@ -173,6 +183,9 @@ struct FileSummary {
     tool_uses_inserted: usize,
     tool_results_inserted: usize,
     file_snapshots_inserted: usize,
+    events_corrected: usize,
+    tool_uses_linked: usize,
+    tool_results_elided: usize,
     lines_skipped: usize,
     lines_malformed: usize,
 }
@@ -252,6 +265,7 @@ async fn scan_one_file(
     file_summary.events_inserted = insert_summary.inserted;
     file_summary.events_duplicates = insert_summary.skipped_duplicate;
     file_summary.uuid_duplicates_skipped = insert_summary.uuid_duplicate_indices.len();
+    file_summary.events_corrected = insert_summary.corrected_partial;
 
     // v0.1.17 / Phase 1.5: insert the auxiliary tool-data rows. Runs
     // in its own transaction; INSERT OR IGNORE on the (source, *_id)
@@ -268,6 +282,8 @@ async fn scan_one_file(
     file_summary.tool_uses_inserted = tool_summary.tool_uses_inserted;
     file_summary.tool_results_inserted = tool_summary.tool_results_inserted;
     file_summary.file_snapshots_inserted = tool_summary.file_snapshots_inserted;
+    file_summary.tool_uses_linked = tool_summary.tool_uses_linked;
+    file_summary.tool_results_elided = tool_summary.tool_results_elided;
 
     // v0.1.16: emit per-event WARN logs with the documented context.
     // Steady-state value is zero (Phase 0 found no current duplicates);

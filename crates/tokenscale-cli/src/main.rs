@@ -49,7 +49,7 @@ use tokenscale_ingest_cc::statusline::{
     ingest_statusline_spool, record_snapshot, render_status_line, StatuslineSnapshot,
 };
 use tokenscale_ingest_cc::{
-    backfill_captures, run_scan_multi, ScanSummary, DEFAULT_BACKFILL_BATCH_SIZE,
+    backfill_captures, backfill_usage, run_scan_multi, ScanSummary, DEFAULT_BACKFILL_BATCH_SIZE,
 };
 use tokenscale_server::{serve, AppState};
 use tokenscale_store::{
@@ -300,6 +300,13 @@ enum BackfillAction {
     /// multi-gigabyte database. Resumable, and a no-op once complete.
     /// Needs `store_raw = true` at original ingest; otherwise use
     /// `tokenscale scan --rebuild`.
+    ///
+    /// Since v0.1.31 it also fills the usage columns (inference geo,
+    /// server tool counts, iterations, fallback credit) and applies the
+    /// cache-write rule where a line's breakdown disagrees with its
+    /// total, on a cursor of its own. Partial output counts are
+    /// corrected by `tokenscale scan --rescan`, which rereads the
+    /// transcripts still on disk.
     Captures,
 }
 
@@ -1066,6 +1073,14 @@ async fn command_scan(config_path: &std::path::Path, mode: ScanMode) -> Result<(
         summary.lines_skipped,
         summary.lines_malformed
     );
+    // v0.1.31: corrections and links happen on a rescan of transcripts
+    // ingested by an older binary; silent when there were none.
+    if summary.events_corrected > 0 || summary.tool_uses_linked > 0 {
+        println!(
+            "Corrected {} event(s) whose stored output count was a partial, mid-stream value; linked {} tool call(s) to their request.",
+            summary.events_corrected, summary.tool_uses_linked
+        );
+    }
 
     let spool_dirs = config.effective_statusline_spool_dirs()?;
     let spool = ingest_statusline_spool(&database, &spool_dirs)
@@ -1450,6 +1465,33 @@ async fn command_backfill_captures(config_path: &std::path::Path) -> Result<()> 
             summary.rows_updated,
             summary.rows_without_captures,
             summary.through_id
+        );
+    }
+
+    println!("Backfilling usage fields (v0.1.31) from stored raw payloads ...");
+    let started = std::time::Instant::now();
+    let mut last_report = std::time::Instant::now();
+    let usage = backfill_usage(&database, DEFAULT_BACKFILL_BATCH_SIZE, |progress| {
+        if last_report.elapsed() >= std::time::Duration::from_secs(5) {
+            println!(
+                "  through event id {}: {} examined, {} captured",
+                progress.through_id, progress.rows_examined, progress.rows_captured
+            );
+            last_report = std::time::Instant::now();
+        }
+    })
+    .await
+    .context("backfilling usage fields")?;
+    if usage.rows_examined == 0 {
+        println!("Nothing to backfill: the usage fields are already filled.");
+    } else {
+        println!(
+            "Usage backfill complete in {:.1}s: {} event(s) examined, {} with usage fields, {} cache-write split(s) corrected. Through event id {}.",
+            started.elapsed().as_secs_f64(),
+            usage.rows_examined,
+            usage.rows_captured,
+            usage.rows_cache_writes_corrected,
+            usage.through_id
         );
     }
     Ok(())

@@ -48,8 +48,9 @@ pub use budget_queries::{
     UsageGroupBy, WindowHistoryPoint,
 };
 pub use captures_backfill::{
-    apply_captures_backfill, captures_backfill_cursor, fetch_captures_backfill_batch,
-    max_event_id,
+    apply_captures_backfill, apply_usage_backfill, captures_backfill_cursor,
+    fetch_captures_backfill_batch, fetch_usage_backfill_batch, max_event_id,
+    usage_backfill_cursor, UsageBackfillApplied, UsageBackfillUpdate,
 };
 pub use database::Database;
 pub use error::{Result, StoreError};
@@ -121,7 +122,64 @@ mod tests {
             git_branch: None,
             raw: None,
             captures: tokenscale_core::EventCaptures::default(),
+            usage: tokenscale_core::UsageExtras::default(),
         }
+    }
+
+    /// D16 (v0.1.31). Claude Code's first line of a request can carry a
+    /// mid-stream output count; a later line with a larger count
+    /// replaces it, and nothing else does.
+    #[tokio::test]
+    async fn a_later_line_with_more_output_corrects_a_partial_row() -> Result<()> {
+        let database = Database::open_in_memory_for_tests().await?;
+        let line = |uuid: &str, model: &str, output: u64, raw: &str| Event {
+            uuid: Some(uuid.to_owned()),
+            model: model.to_owned(),
+            output_tokens: output,
+            raw: Some(raw.to_owned()),
+            captures: tokenscale_core::EventCaptures {
+                thinking_tokens: Some(output / 2),
+                ..tokenscale_core::EventCaptures::default()
+            },
+            ..sample_event()
+        };
+        let stored = |database: &Database| {
+            let pool = database.pool().clone();
+            async move {
+                sqlx::query_as::<_, (i64, Option<i64>, String, String)>(
+                    "SELECT output_tokens, thinking_tokens, raw, uuid FROM events",
+                )
+                .fetch_one(&pool)
+                .await
+            }
+        };
+
+        insert_events(&database, &[line("u1", "claude-opus-4-7", 8, "first")]).await?;
+        let summary =
+            insert_events(&database, &[line("u2", "claude-opus-4-7", 2661, "last")]).await?;
+        assert_eq!(summary.corrected_partial, 1);
+        assert_eq!(summary.skipped_duplicate, 1);
+        assert_eq!(
+            stored(&database).await?,
+            (2661, Some(1330), "last".to_owned(), "u1".to_owned()),
+            "counts and payload follow the larger line; the row keeps its first uuid"
+        );
+
+        // A rescan of the first line, an error line sharing the request
+        // id, and a different model all leave the row alone.
+        let again = insert_events(
+            &database,
+            &[
+                line("u1", "claude-opus-4-7", 8, "first"),
+                line("u3", "<synthetic>", 0, "error"),
+                line("u4", "claude-fable-5", 9000, "other model"),
+            ],
+        )
+        .await?;
+        assert_eq!(again.corrected_partial, 0);
+        assert_eq!(stored(&database).await?.0, 2661);
+        assert_eq!(count_events(&database).await?, 1);
+        Ok(())
     }
 
     /// Issue #14. Two processes scanning one database: each batch reads
@@ -195,6 +253,7 @@ mod tests {
             InsertSummary {
                 inserted: 1,
                 skipped_duplicate: 0,
+                corrected_partial: 0,
                 uuid_duplicate_indices: vec![],
             }
         );
@@ -205,6 +264,7 @@ mod tests {
             InsertSummary {
                 inserted: 0,
                 skipped_duplicate: 1,
+                corrected_partial: 0,
                 uuid_duplicate_indices: vec![],
             }
         );

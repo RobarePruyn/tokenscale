@@ -426,6 +426,7 @@ egrid_subregion_full_name = "SERC Virginia/Carolina"
             git_branch: None,
             raw: None,
             captures: tokenscale_core::EventCaptures::default(),
+            usage: tokenscale_core::UsageExtras::default(),
         };
         insert_events(&database, std::slice::from_ref(&event)).await.unwrap();
 
