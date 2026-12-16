@@ -447,4 +447,96 @@ valid_from_source  = "fixture"
         assert_eq!(latest.context_tokens, 100_000);
         assert!(close(latest.cost_usd, 0.01), "{}", latest.cost_usd);
     }
+    /// v0.1.33: a second provider. Codex events (provider `openai`) are
+    /// priced from `openai` rows only, never pick up an Anthropic row or
+    /// modifier, and are kept out of a provider-filtered usage query.
+    #[tokio::test]
+    async fn openai_events_price_from_openai_rows_and_filter_by_provider() {
+        let toml = format!(
+            "{PRICING_TOML}
+[providers.openai]
+display_name = \"OpenAI\"
+
+[providers.openai.models.\"gpt-6.3-astra\"]
+display_name              = \"GPT-6.3 Astra\"
+valid_from                = \"2026-12-11\"
+input_usd_per_mtok        = 8.00
+output_usd_per_mtok       = 40.00
+cache_read_usd_per_mtok   = 0.40
+cache_write_5m_multiplier = 1.25
+cache_write_1h_multiplier = 2.50
+source_url                = \"https://example.test/openai\"
+source_accessed_at        = \"2026-12-15\"
+"
+        );
+        let database = Database::open_in_memory_for_tests().await.unwrap();
+        sync_pricing(&database, &PricingFile::parse(&toml).unwrap())
+            .await
+            .unwrap();
+        let codex = |index: usize, model: &str, tokens: [u64; 4], speed: Option<&str>| {
+            let mut event = event(
+                index,
+                &Case { model: "unused", day: (12, 14), speed: None, geo: None, tokens: [0; 5] },
+            );
+            event.source = "codex".to_owned();
+            event.model = model.to_owned();
+            event.input_tokens = tokens[0];
+            event.output_tokens = tokens[1];
+            event.cache_read_tokens = tokens[2];
+            event.cache_write_5m_tokens = tokens[3];
+            event.session_id = Some("thread-a".to_owned());
+            event.captures.speed = speed.map(str::to_owned);
+            event
+        };
+        insert_events(
+            &database,
+            &[
+                // 2,650 uncached x 8 + 11,008 cached x 0.40 + 128 out x 40
+                // + 1,000 written x 8 x 1.25, per million.
+                codex(1, "gpt-6.3-astra", [2_650, 128, 11_008, 1_000], Some("standard")),
+                // Over 100k prompt tokens: no Haiku-style tier applies.
+                codex(2, "gpt-6.3-astra", [200_000, 0, 0, 0], None),
+                // Fast with no OpenAI modifier row: standard, counted.
+                codex(3, "gpt-6.3-astra", [1_000_000, 0, 0, 0], Some("fast")),
+                // A Claude model id under the openai provider: unpriced.
+                codex(4, "claude-opus-4-8", [1_000_000, 0, 0, 0], None),
+                // And one Claude Code event for the filter check: 7.5.
+                event(5, &cases()[0].0),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let first = (2_650.0 * 8.0 + 11_008.0 * 0.40 + 128.0 * 40.0 + 1_000.0 * 8.0 * 1.25) / 1e6;
+        let codex_total = first + 1.6 + 8.0;
+
+        let all = usage_cost_rows(&database, &UsageFilter::default(), UsageGroupBy::None)
+            .await
+            .unwrap();
+        let total: f64 = all.iter().map(|row| row.cost_usd).sum();
+        assert!(close(total, codex_total + 7.5), "{total}");
+        let missing: i64 = all.iter().map(|row| row.events_missing_pricing).sum();
+        assert_eq!(missing, 1);
+        let unsourced: i64 = all.iter().map(|row| row.events_fast_premium_unsourced).sum();
+        assert_eq!(unsourced, 1);
+
+        let only = |provider: &str| UsageFilter {
+            provider: Some(provider.to_owned()),
+            ..UsageFilter::default()
+        };
+        let anthropic = usage_cost_rows(&database, &only("anthropic"), UsageGroupBy::None)
+            .await
+            .unwrap();
+        assert_eq!(anthropic.iter().map(|row| row.events).sum::<i64>(), 1);
+        assert!(close(anthropic.iter().map(|row| row.cost_usd).sum(), 7.5));
+        let openai = usage_cost_rows(&database, &only("openai"), UsageGroupBy::None)
+            .await
+            .unwrap();
+        assert_eq!(openai.iter().map(|row| row.events).sum::<i64>(), 4);
+        assert!(close(openai.iter().map(|row| row.cost_usd).sum(), codex_total));
+
+        let latest = session_latest_request(&database, "thread-a").await.unwrap().unwrap();
+        assert_eq!(latest.model, "claude-opus-4-8");
+        assert!(!latest.is_priced);
+    }
 }

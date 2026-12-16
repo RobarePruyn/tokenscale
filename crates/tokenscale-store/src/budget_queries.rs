@@ -37,6 +37,10 @@ pub struct UsageFilter {
     pub to: Option<DateTime<Utc>>,
     pub session_id: Option<String>,
     pub project_id: Option<String>,
+    /// Only events whose source belongs to this provider (`sources.provider`).
+    /// `None` covers every provider. v0.1.33: the budget connector passes
+    /// `anthropic`, so Codex usage never enters Claude's figures (D30).
+    pub provider: Option<String>,
 }
 
 /// One cell of grouped usage. Token counts are raw; `cost_usd` is list
@@ -140,6 +144,10 @@ pub async fn usage_cost_rows(
     if let Some(project_id) = &filter.project_id {
         builder.push(" AND events.project_id = ");
         builder.push_bind(project_id.clone());
+    }
+    if let Some(provider) = &filter.provider {
+        builder.push(" AND sources.provider = ");
+        builder.push_bind(provider.clone());
     }
     builder.push(" GROUP BY 1, 2, 3, 4 ORDER BY cost_usd DESC, model ASC");
 
@@ -250,6 +258,11 @@ pub async fn session_project_rows(
     if let Some(project_id) = &filter.project_id {
         builder.push(" AND project_id = ");
         builder.push_bind(project_id.clone());
+    }
+    if let Some(provider) = &filter.provider {
+        builder.push(" AND source IN (SELECT kind FROM sources WHERE provider = ");
+        builder.push_bind(provider.clone());
+        builder.push(")");
     }
     builder.push(" GROUP BY session_id, project_id ORDER BY session_id ASC, events DESC");
 

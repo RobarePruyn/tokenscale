@@ -45,8 +45,12 @@
 
 schema_version = 1
 file_status    = "production"
-file_version   = "1.7"
-file_published = "2026-12-12"
+file_version   = "1.8"
+file_published = "2026-12-15"
+# v1.8 (2026-12-15): OpenAI as a second provider (D28 of
+# docs/roadmap-openai-codex-source.md), for Codex usage. Seven models
+# with a dated price at release, and one Fast-mode modifier. No
+# Anthropic row changes. See the OpenAI section at the end of the file.
 # v1.7 (2026-12-12): price modifiers (D18), no base-rate changes. Fast
 # mode, US-only inference and the Haiku 5.5 long-prompt tier, each as
 # multipliers on the base rows, each with a dated source for valid_from.
@@ -790,3 +794,154 @@ source_url         = "https://platform.claude.com/docs/en/about-claude/pricing"
 source_accessed_at = "2026-12-12"
 valid_from_source  = "Haiku 5.5 launch post, 2026-10-07 (https://www.anthropic.com/news/claude-haiku-5-5): pricing column \"Haiku 5.5 prompts up to / over 100k\" with input $0.10 / $0.50, output $0.50 / $2.50, cache reads $0.01 / $0.05, cache writes $0.125 / $0.625."
 notes              = "0.50 / 2.50 per MTok, cache read 0.05, 5m cache write 0.625, against 0.10 / 0.50 / 0.01 / 0.125: 5x on every category. Pricing page: prompt length \"counts all of its input tokens, including cache reads and cache writes\"."
+
+# ============================================================================
+# [providers.openai]   OpenAI API list prices (v1.8, D28)
+# ============================================================================
+# Used for Codex usage (source `codex`): cost is what the same tokens
+# would cost at API list price, as for Claude Code. It is not what a
+# ChatGPT plan charges.
+#
+# Sources, all accessed 2026-12-15:
+#   - pricing page: https://developers.openai.com/api/docs/pricing
+#     (Standard table, prompts up to 272,000 input tokens)
+#   - API changelog: https://developers.openai.com/api/docs/changelog
+#     (release dates)
+#   - launch posts, cited per row
+#   - prompt-caching guide:
+#     https://developers.openai.com/api/docs/guides/prompt-caching
+#     ("cache writes cost 1.25x the standard, uncached input-token rate
+#     for the default 30-minute lifetime"; 12 hours costs 2.5x)
+#
+# Column meanings differ from Anthropic's, by necessity of the schema:
+#   - cache_write_5m_multiplier holds the 30-minute write (1.25x).
+#   - cache_write_1h_multiplier holds the 12-hour write (2.5x). Codex
+#     reports one cache-write count and no lifetime, so it is unused
+#     today.
+#   - Cached and cache-write tokens are inside OpenAI's input_tokens;
+#     the Codex ingester subtracts them, so `events.input_tokens` is
+#     uncached input as for Claude.
+#
+# Not priced here:
+#   - Long context (over 272,000 input tokens: 2x input, cached input
+#     and cache writes, 1.5x output). OpenAI's Enterprise rate card says
+#     it "Does not apply to Codex when you sign in with ChatGPT"
+#     (https://help.openai.com/en/articles/20001415-chatgpt-rate-card-enterprise-token-based-pricing).
+#     For a future API source, see D32.
+#   - Cache writes are priced at list although the same rate card says
+#     "Codex does not charge for cache writes" (D28).
+#   - gpt-6.1-terra (released 2026-10-26; 1 / 0.05 / 5 today): no
+#     release-day price read.
+#   - gpt-5.6-luna (0.20 / 1.20 today): cut on 2026-07-30 ("costs 80%
+#     less"), the dollar figures before and after the cut not stated in
+#     words.
+#   Events on those models count as missing pricing.
+# ----------------------------------------------------------------------------
+
+[providers.openai]
+display_name = "OpenAI"
+
+[[providers.openai.models."gpt-6.3-astra"]]
+display_name              = "GPT-6.3 Astra"
+valid_from                = "2026-12-11"
+input_usd_per_mtok        = 8.00
+output_usd_per_mtok       = 40.00
+cache_read_usd_per_mtok   = 0.40
+cache_write_5m_multiplier = 1.25
+cache_write_1h_multiplier = 2.50
+source_url                = "https://developers.openai.com/api/docs/pricing"
+source_accessed_at        = "2026-12-15"
+launch_date_source        = "API changelog, 2026-12-11: \"GPT-6.3 Astra is available in the Responses API and Chat Completions\". Launch post https://openai.com/index/introducing-gpt-6-3-astra/: \"In the API, prices per million tokens are unchanged from GPT-6.2 Astra ($8 for input, $0.40 for cached input, and $40 for output).\""
+notes                     = "Cache write 10.00 (30 min) and 20.00 (12 h) per the pricing page and the model page."
+
+[[providers.openai.models."gpt-6.2-astra"]]
+display_name              = "GPT-6.2 Astra"
+valid_from                = "2026-11-17"
+input_usd_per_mtok        = 8.00
+output_usd_per_mtok       = 40.00
+cache_read_usd_per_mtok   = 0.40
+cache_write_5m_multiplier = 1.25
+cache_write_1h_multiplier = 2.50
+source_url                = "https://developers.openai.com/api/docs/pricing"
+source_accessed_at        = "2026-12-15"
+launch_date_source        = "API changelog, 2026-11-17. Launch post https://openai.com/index/introducing-gpt-6-2-astra-sol: \"Standard API rates per million tokens are $8 for input, $0.40 for cached input, and $40 for output.\""
+
+[[providers.openai.models."gpt-6.2-sol"]]
+display_name              = "GPT-6.2 Sol"
+valid_from                = "2026-11-17"
+input_usd_per_mtok        = 2.00
+output_usd_per_mtok       = 10.00
+cache_read_usd_per_mtok   = 0.10
+cache_write_5m_multiplier = 1.25
+cache_write_1h_multiplier = 2.50
+source_url                = "https://developers.openai.com/api/docs/pricing"
+source_accessed_at        = "2026-12-15"
+launch_date_source        = "API changelog, 2026-11-17. Launch post https://openai.com/index/introducing-gpt-6-2-astra-sol: \"GPT-6.2 Sol carries forward GPT-6.1 Sol's rates of $2 for input, $0.10 for cached input, and $10 for output\"."
+
+[[providers.openai.models."gpt-6.1-sol"]]
+display_name              = "GPT-6.1 Sol"
+valid_from                = "2026-09-29"
+input_usd_per_mtok        = 2.00
+output_usd_per_mtok       = 10.00
+cache_read_usd_per_mtok   = 0.10
+cache_write_5m_multiplier = 1.25
+cache_write_1h_multiplier = 2.50
+source_url                = "https://developers.openai.com/api/docs/pricing"
+source_accessed_at        = "2026-12-15"
+launch_date_source        = "API changelog, 2026-09-29: \"$2 input, $0.10 cached input, $2.50 cache write, and $10 output\" for prompts up to 272K."
+
+[[providers.openai.models."gpt-6-sol"]]
+display_name              = "GPT-6 Sol"
+valid_from                = "2026-09-22"
+input_usd_per_mtok        = 2.00
+output_usd_per_mtok       = 10.00
+cache_read_usd_per_mtok   = 0.20
+cache_write_5m_multiplier = 1.25
+cache_write_1h_multiplier = 2.50
+source_url                = "https://developers.openai.com/api/docs/pricing"
+source_accessed_at        = "2026-12-15"
+launch_date_source        = "API changelog, 2026-09-22: GPT-6 Sol at $2 input, $0.20 cached input, $10 output for prompts up to 272K."
+
+[[providers.openai.models."gpt-6-luna"]]
+display_name              = "GPT-6 Luna"
+valid_from                = "2026-09-22"
+input_usd_per_mtok        = 0.10
+output_usd_per_mtok       = 0.50
+cache_read_usd_per_mtok   = 0.01
+cache_write_5m_multiplier = 1.25
+cache_write_1h_multiplier = 2.50
+source_url                = "https://developers.openai.com/api/docs/pricing"
+source_accessed_at        = "2026-12-15"
+launch_date_source        = "API changelog, 2026-09-22: GPT-6 Luna at $0.10 input, $0.01 cached input, $0.50 output for prompts up to 272K."
+
+[[providers.openai.models."gpt-6-astra"]]
+display_name              = "GPT-6 Astra"
+valid_from                = "2026-09-03"
+input_usd_per_mtok        = 10.00
+output_usd_per_mtok       = 50.00
+cache_read_usd_per_mtok   = 1.00
+cache_write_5m_multiplier = 1.25
+cache_write_1h_multiplier = 2.50
+source_url                = "https://developers.openai.com/api/docs/pricing"
+source_accessed_at        = "2026-12-15"
+launch_date_source        = "API changelog, 2026-09-03. Launch post https://openai.com/index/gpt-6-astra/: \"OpenAI API Standard pricing is $10 per million input tokens and $50 per million output tokens.\" Cached input 1.00 per the GPT-6.1 Sol post (https://openai.com/index/introducing-gpt-6-1-sol/, 2026-09-29) and today's pricing page."
+
+# Fast mode (formerly Priority processing; Codex records the tier as
+# `priority`, and OpenAI bills priority-tagged requests as Fast). Today's
+# pricing page shows Fast at 2x Standard on every rate for every model
+# above, but only GPT-6 Astra has a dated statement of it. Fast events on
+# the other models are priced at Standard and counted as
+# events_fast_premium_unsourced until a dated source is found.
+[[providers.openai.modifiers]]
+dimension          = "speed"
+value              = "fast"
+models             = ["gpt-6-astra"]
+valid_from         = "2026-09-03"
+input_mult         = 2.0
+output_mult        = 2.0
+cache_read_mult    = 2.0
+cache_write_mult   = 2.0
+source_url         = "https://openai.com/index/gpt-6-astra/"
+source_accessed_at = "2026-12-15"
+valid_from_source  = "GPT-6 Astra launch post (API changelog 2026-09-03): \"Fast mode is available for GPT-6 Astra in the API and delivers up to 2x the speed of Standard processing at 2x the Standard price.\""
+notes              = "20 / 100 per MTok against 10 / 50 standard; cached input 2.00 on today's pricing page."

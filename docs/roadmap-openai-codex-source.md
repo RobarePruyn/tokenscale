@@ -1,0 +1,216 @@
+# OpenAI as a second provider: Codex usage, prices and limits
+
+**Status:** D24 to D31 and D-R18 signed off by the maintainer 2026-12-15, as recommended. D32 (OpenAI API usage) was added the same day at the maintainer's request and approved. Phase 1 built as v0.1.33 on 2026-12-15, not committed (section 7).
+
+**Origin:** the maintainer asked on 2026-12-15 to integrate OpenAI (ChatGPT and Codex). Steward (the Mediacast coordination session) supplied scoping notes written 2026-12-14 and its requirements on 2026-12-15. Points taken from those notes are marked "Steward"; the others were checked here against the code, the files on disk or OpenAI's pages.
+
+**Numbering:** engineering decisions continue after D23, research decisions after D-R17 (`roadmap-usage-schema-cost-energy.md`).
+
+---
+
+## 1. Evidence
+
+### 1.1 What Codex writes
+
+Codex CLI 0.177.4 on the Studio, signed in to ChatGPT Plus. Two session files, both from 2026-12-14, under `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`. This is a small sample: one model, one day, one CLI version. Only structure, ids and numbers were read; `auth.json` was not opened.
+
+| Record | Carries | Use |
+|---|---|---|
+| `token_usage_record` | `response_id`, `thread_id`, `turn_id`, `model`, per-response `usage`, running turn and thread totals | One event per record |
+| `event_msg` / `token_count` | `rate_limits`: plan type, used percent, window minutes (300 and 10080), reset time | Limit readings |
+| `event_msg` / `thread_settings_applied` | `service_tier`, `reasoning_effort` (null in this sample) | Speed and effort |
+| `session_meta` | `cwd`, git branch, `originator`, CLI version, `forked_from_id` | Project, branch, fork parent |
+
+Measured over the 22 `token_usage_record` lines:
+
+- All 22 `response_id` values are distinct, across both files.
+- Per-response usage sums to 740,541 input (680,832 cached) and 18,088 output tokens: 758,629 in total.
+- `total_tokens = input_tokens + output_tokens`. Cached input is therefore part of input, and reasoning is part of output.
+- The second file is a fork. Its running totals start at the parent's 236,604 tokens. Summing the two files' final totals gives 995,233, which counts the parent twice.
+- `cache_write_input_tokens` is 0 on every record, so its relation to `input_tokens` cannot be observed yet.
+- `token_count` repeats: one of 23 was a duplicate. It is not a safe source for usage.
+
+### 1.2 Published prices
+
+From https://developers.openai.com/api/docs/pricing, accessed 2026-12-15. USD per million tokens, standard, up to 272,000 input tokens.
+
+| Model | Input | Cached input | Cache write, 30 min | Cache write, 12 h | Output |
+|---|---|---|---|---|---|
+| gpt-6.3-astra | 8.00 | 0.40 | 10.00 | 20.00 | 40.00 |
+| gpt-6.2-astra | 8.00 | 0.40 | 10.00 | 20.00 | 40.00 |
+| gpt-6.2-sol | 2.00 | 0.10 | 2.50 | 5.00 | 10.00 |
+| gpt-6.1-sol | 2.00 | 0.10 | 2.50 | 5.00 | 10.00 |
+| gpt-6.1-terra | 1.00 | 0.05 | 1.25 | 2.50 | 5.00 |
+| gpt-6-astra | 10.00 | 1.00 | 12.50 | 25.00 | 50.00 |
+| gpt-6-sol | 2.00 | 0.20 | 2.50 | 5.00 | 10.00 |
+| gpt-6-luna | 0.10 | 0.01 | 0.125 | 0.25 | 0.50 |
+| gpt-5.6-luna | 0.20 | 0.02 | 0.25 | 0.50 | 1.20 |
+
+- **Fast mode:** 2x every rate, for all nine models. Codex names this tier `priority`; OpenAI renamed it Fast on 2026-07-30.
+- **Long context (over 272,000 input tokens):** 2x input, cached input and cache writes; 1.5x output. OpenAI's page says the higher rate covers the whole request for GPT-6.3 Astra; it does not say so for the others.
+- **The two multiply.** GPT-6.3 Astra fast and long is published as 32 input and 120 output, which is 8 x 2 x 2 and 40 x 2 x 1.5. The existing modifier product (D18) reproduces it.
+- **Codex exceptions:** OpenAI's Enterprise rate card says "Codex does not charge for cache writes" and that the long-context rate "Does not apply to Codex when you sign in with ChatGPT". https://help.openai.com/en/articles/20001415-chatgpt-rate-card-enterprise-token-based-pricing, accessed 2026-12-15. It covers Enterprise agreements; no page read says what Codex costs on Plus.
+
+At standard rates the 22 requests come to about $1.47. That is consumption at API list price, not a charge.
+
+### 1.3 What our code assumes today
+
+- **Ready:** pricing, alias and modifier joins all match on `sources.provider` (`crates/tokenscale-store/src/cost_sql.rs`). `events` needs no new token column.
+- **Claude only, limits:** `rate_limit_snapshots` has no provider column. Its `limit_window` names are Claude's, so a Codex five-hour reading would be taken for a Claude one.
+- **Claude only, budget tools:** `crates/tokenscale-connector/src/local.rs` fixes the source to `claude_code` and the provider to `anthropic`.
+- **Claude only, prompt tier:** the only rule is "over 100,000 tokens", written into the shared SQL. It must not apply to OpenAI models.
+- **Hidden in the dashboard:** the provider filter is hard-set to `all`, with a comment saying to restore it when a second provider lands.
+- **Scan status:** `/health` and the connector report the last Claude Code scan only.
+
+---
+
+## 2. Decisions for sign-off
+
+### D24. Scope: Codex first
+
+**Recommendation:** ingest Codex's local files. OpenAI API usage is also in scope as a tracked item (maintainer, 2026-12-15); see D32. Leave ChatGPT chats out: `docs/data-sources.md` records no per-user usage feed, which should be rechecked before the docs repeat it for OpenAI.
+
+### D25. New crate, read-only, no conversation content
+
+**Recommendation:** `crates/tokenscale-ingest-codex`, with source kind `codex` and provider `openai`.
+
+- It never stores raw lines, whatever `ingest.store_raw` says, and never stores titles, previews, prompts or tool output. `events.raw` stays NULL for this source.
+- It opens only `rollout-*.jsonl` files under the configured roots. It never opens `auth.json` or the SQLite files.
+- The walker and the parser are separate, and input is treated as untrusted, so a usage-only export could feed the same parser later (Steward).
+- Roots come from a new `[ingest].codex_roots` setting, default `~/.codex/sessions`. A missing folder is not an error.
+
+**Cost of this choice:** without raw lines, a parser mistake can be repaired only while the session files are still on disk. That is the trade for not copying prompts and code into the database.
+
+### D26. Field mapping
+
+| Event column | Codex value |
+|---|---|
+| `request_id` | `response_id` (the dedupe key) |
+| `input_tokens` | `input_tokens - cached_input_tokens - cache_write_input_tokens` (D26a) |
+| `cache_read_tokens` | `cached_input_tokens` |
+| `cache_write_5m_tokens` | `cache_write_input_tokens`, with a 1.25 multiplier (the 30-minute price) |
+| `output_tokens` | `output_tokens` |
+| `thinking_tokens` | `reasoning_output_tokens` (already inside output, never added) |
+| `session_id` | `thread_id` |
+| `project_id`, `git_branch` | from `session_meta` and the turn's `cwd` |
+| `speed` | `fast` when the service tier is `priority` |
+| `effort`, `entrypoint` | reasoning effort; `originator` |
+
+Running totals are never stored; they serve only as a check. A record whose cached and cache-write counts together exceed its input is rejected and counted, not clamped.
+
+**D26a, resolved 2026-12-15:** cache-write tokens are inside `input_tokens`. OpenAI's usage reference describes `input_tokens` as "including cached and cache-write tokens", and its prompt-caching guide works the same subtraction. The default cache lifetime is 30 minutes at 1.25x input. These are API documents; that Codex's file uses the same convention is inferred from the matching field names, since every Codex value so far is 0. The first non-zero value is to be checked by hand.
+
+**Naming debt, accepted:** the column would hold 30-minute writes under a `5m` name. The rename belongs with the Postgres schema in `spec-engineering-cost-service.md`.
+
+### D27. Fork lineage
+
+**Recommendation:** a small table `session_lineage (source, session_id, parent_session_id)`, filled from `forked_from_id`. Steward needs the parent to cost an Astra trial that spans a fork. Costs are never rolled up silently: each thread shows its own requests, and the parent is a link.
+
+### D28. Prices
+
+**Recommendation:** add `[providers.openai]` to `pricing.toml` with the nine models in 1.2, plus fast modifiers.
+
+- **What cost means:** API list price, as for Claude. ChatGPT Plus goes in as a subscription row.
+- **Long context:** do not apply it to the `codex` source, because OpenAI's own rate card exempts Codex under a ChatGPT sign-in. Record the rates in the file's notes for a later API source. No request so far is near the threshold (largest input: about 60,000).
+- **Cache writes:** price them at list, although Codex does not charge for them, and say so in `cost-methodology.md`. The effect today is zero.
+- **`valid_from`:** OpenAI's API changelog (https://developers.openai.com/api/docs/changelog, accessed 2026-12-15) dates the releases: GPT-6.3 Astra 2026-12-11, GPT-6.2 Astra and Sol 2026-11-17, GPT-6.1 Terra 2026-10-26, GPT-6.1 Sol 2026-09-29, GPT-6 Sol and Luna 2026-09-22, GPT-6 Astra 2026-09-03. GPT-5.6 Luna starts at its 2026-07-30 price cut, because the earlier price has not been read. Before each row is written, confirm that today's price also applied on its release date.
+- **Drift checker:** it reads Anthropic's page only. Mark the OpenAI block as hand-checked at release, and extend the checker in phase 4. Until then a price change could go unnoticed.
+
+### D29. Limits carry a provider
+
+**Recommendation:** add `provider TEXT NOT NULL DEFAULT 'anthropic'` to `rate_limit_snapshots`, rebuild its unique index to include it, and filter every reader by provider. Codex windows map by length (300 minutes, 10,080 minutes), not by the labels `primary` and `secondary`. An unknown length is stored and reported as unknown.
+
+A Codex reading is only as fresh as the last Codex request, so it goes stale when Codex is idle. The existing `fresh_at` rules (D13) cover this.
+
+### D30. Budget tools show Codex separately
+
+**Recommendation:** `budget_status` gains a separate OpenAI section with its own windows and pressure. Claude's pressure level, `pressure_driver` and the hook's notices stay exactly as they are, driven by Claude alone.
+
+- The two are never merged into one level (Steward).
+- `usage_summary` can group and filter by provider. Its default stays Claude only, so figures other sessions rely on do not shift.
+- `gpt-6.3-astra` is not offered as a subagent model in advice (Steward).
+
+### D31. Dashboard
+
+**Recommendation:** restore the provider filter, defaulting to all providers, and label the total when it covers more than one.
+
+### D32. OpenAI API usage (design proposed, not signed off)
+
+The maintainer wants API use tracked. OpenAI has two organization endpoints, both called with an admin key:
+
+| Endpoint | Gives | Limits |
+|---|---|---|
+| `/v1/organization/usage/completions` | Tokens by model, project, key and service tier, with cached and cache-write counts split out; buckets of one minute, hour or day | Totals per bucket, not per request; no long-context field |
+| `/v1/organization/costs` | Actual cost by line item, project and key | Daily buckets only |
+
+**Recommendation:**
+
+- A separate source kind, `openai_api`, in its own crate, so API and Codex usage never mix.
+- Hourly usage buckets, stored in their own table. A recent bucket can still grow, so each read replaces it; `events` holds one row per request and ignores repeats, which is the wrong rule here.
+- Cost comes from the costs endpoint, because it is what OpenAI says it charged. Our list-price estimate is shown beside it as a check; it cannot see long-context surcharges.
+- The admin key lives in 1Password and reaches the process through `op-env`. It is never written to the config file or the database.
+- Whether these endpoints include Codex under a ChatGPT sign-in is not stated. Check for overlap with Codex totals before adding the two together.
+
+**Needs from the maintainer:** an admin key, and confirmation of whether any API spend exists yet. If there is none, the parser can be built on fixtures, but the real-data check has to wait.
+
+### D-R18. Energy for GPT-6 models
+
+**Recommendation:** ship with no factor, shown as missing. The file has GPT-4o, GPT-5, o3 and GPT-4.1 nano only, and OpenAI publishes no per-model energy. Estimating GPT-6 from price, as was done for Claude models, is a methodology choice that needs its own pass through `research-cadence.md`. Usage is captured from day one, so a later factor fills in history.
+
+---
+
+## 3. Phases
+
+| Phase | Contents | Needs |
+|---|---|---|
+| 1 | D25, D26, D27, D28, and the provider filter in `usage_summary`: Codex usage and cost per thread | D24 to D28 |
+| 2 | D29, D30: Codex limits beside Claude's | Phase 1 |
+| 3 | D32: OpenAI API usage and cost | D32 sign-off, an admin key |
+| 4 | D31, the drift checker, D-R18 | Phase 1 |
+
+Phase 1 answers Steward's first need (tokens and cost per Codex thread), phase 2 the second (headroom, so Astra can take overflow when Fable is short).
+
+The `usage_summary` default has to land in phase 1 with the ingester. Otherwise Codex cost would appear in figures Claude sessions already read.
+
+**Migrations** are forward-only and additive: the `sources` row and `session_lineage` in phase 1, the provider column in phase 2. This is also to be stated in each migration header and in the CHANGELOG.
+
+**Release timing:** no Studio upgrade on Thu 2026-12-17 or Fri 2026-12-18; other sessions depend on the live hook and budget readings then (Steward).
+
+## 4. Tests and release gate
+
+- Redacted fixtures only: both file shapes, a fork, a duplicate, a non-zero cache write, a truncated last line.
+- The two real files must give 22 events, 59,709 uncached input, 680,832 cached and 18,088 output tokens. A rescan must add none.
+- A check that no stored column holds prompt or tool text.
+- Claude totals, limits and hook output unchanged on a copy of the production database.
+- One priced GPT event through every path in the `cost_sql.rs` agreement test.
+
+## 5. Maintainer's answers, 2026-12-15
+
+1. **Machines:** Codex runs on the laptop and on the Studio.
+2. **API use:** to be included as a tracked item (D32).
+3. **Freeze:** the Platform freeze (2026-12-20 to 2026-12-27) does not bind this repo.
+4. **Owner:** the Tokenscale session that wrote this document.
+
+## 6. Still open
+
+- **The laptop's files do not reach the Studio.** The existing mirror, `~/.claude-synced/laptop/projects`, holds nothing newer than 2026-08-23. Codex on the laptop needs the same transport, for example `~/.codex/sessions` mirrored to `~/.codex-synced/laptop/sessions` and listed in `codex_roots`. A mirror copies full session files, prompts included, between the two machines; TokenScale still stores only the numbers.
+- **A separate macOS account for Astra** is proposed, not approved. Steward would prefer a usage-only export to a shared folder. D25 allows for it; nothing is built for it now.
+
+## 7. Phase 1 build (v0.1.33)
+
+Built 2026-12-15. Crate `tokenscale-ingest-codex`, migration `20261215000001_codex_source` (forward-only), `pricing.toml` 1.8, a provider filter on the budget connector's usage queries.
+
+**Choices made while building, for the maintainer to confirm:**
+
+1. **Chat folders lose their name.** Codex runs a chat that has no project in `~/Documents/Codex/<date>/<words from the first message>`. That folder name is a preview of the conversation, so it is stored as `~/Documents/Codex`. Found on the real files: one of the two threads ran there.
+2. **Seven of nine models priced.** GPT-6.1 Terra and GPT-5.6 Luna have no release-day price on record and stay unpriced (counted as missing pricing). Neither appears in the data.
+3. **Fast mode priced for GPT-6 Astra only.** Today's pricing page shows Fast at 2x for every model, but only GPT-6 Astra's launch post dates it. A Fast request on GPT-6.3 Astra is therefore priced at Standard and counted as `events_fast_premium_unsourced`, the same rule as Mythos 5.2 on the Anthropic side. None so far.
+4. **The dashboard's default includes Codex.** The API's `provider=all` default now adds Codex to dashboard totals (1.47 USD so far). The provider filter in the dashboard itself is phase 4 (D31). The budget connector, hook and `tokenscale budget` commands count Anthropic only.
+5. **Default roots include `~/.codex/archived_sessions`**, so archived threads are not lost; response-id dedupe makes overlap harmless.
+6. **`scan --rebuild` deletes Codex events too**, and can restore only the responses whose files remain, since no raw line is kept. `--rescan` forgets which files were read.
+7. **The budget connector does not scan Codex** when it brings usage current; `serve` and `tokenscale scan` do. Its figures exclude Codex anyway.
+8. **The health endpoint lists `openai`** among providers, because it reads `sources`.
+
+**Release gate (smoke on a copy of the production database, 2026-12-15):** migration applied, `quick_check` ok. With Claude Code roots pointed at an empty folder, so the Claude rows stayed fixed: the two Codex session files gave 22 responses, 59,709 uncached input, 680,832 cached input and 18,088 output tokens, 59 reasoning tokens, no raw line, one fork linked, two threads (one in the Platform-astra worktree, one in `~/Documents/Codex`). A second scan added nothing. The dashboard API priced the threads at 1.02 and 0.45 USD. The budget connector's 366-day totals were identical before (0.1.32) and after: 138,300 events, 35,814.37 USD, and the same fast and subagent shares. 395 tests pass; clippy adds no warning; the drift detector's tests and a live run pass.
+
+**Seen, not changed:** the sessions API reports `co2eG: 0.0` for a Codex thread whose energy is `null` (all events missing a factor). A zero there reads as "no emissions" rather than "unknown". Whether the dashboard shows it that way was not checked; it applies to any unfactored model, and belongs with D-R18.

@@ -1068,4 +1068,26 @@ valid_from_source = "launch post, 2026-05-28"
         assert!(!file.has_seed_markers());
     }
 
+
+    #[test]
+    fn embedded_openai_block_is_sourced_and_priced() {
+        let file = PricingFile::embedded_default().unwrap();
+        let openai = file.providers.get("openai").expect("openai block");
+        assert_eq!(openai.models.len(), 7);
+        for (model, rows) in &openai.models {
+            for row in rows {
+                assert_ne!(Some(row.valid_from.as_str()), file.file_published.as_deref(), "{model}");
+                assert!(row.launch_date_source.as_deref().is_some_and(|text| !text.trim().is_empty()), "{model}");
+            }
+        }
+        let astra = file.lookup("openai", "gpt-6.3-astra", "2026-12-14").unwrap();
+        assert!((astra.input_usd_per_mtok - 8.0).abs() < f64::EPSILON);
+        assert!((astra.cache_read_usd_per_mtok - 0.40).abs() < f64::EPSILON);
+        assert!((astra.output_usd_per_mtok - 40.0).abs() < f64::EPSILON);
+        assert!(file.lookup("openai", "gpt-6.3-astra", "2026-12-10").is_none());
+        assert!(file.lookup("anthropic", "gpt-6.3-astra", "2026-12-14").is_none());
+        assert_eq!(openai.modifiers.len(), 1);
+        assert_eq!(openai.modifiers[0].model, "gpt-6-astra");
+        assert!(!file.has_seed_markers());
+    }
 }

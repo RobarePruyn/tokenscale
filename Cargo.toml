@@ -10,6 +10,7 @@ members = [
     "crates/tokenscale-cli",
     "crates/tokenscale-core",
     "crates/tokenscale-ingest-cc",
+    "crates/tokenscale-ingest-codex",
     "crates/tokenscale-ingest-api",
     "crates/tokenscale-store",
     "crates/tokenscale-server",
@@ -17,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version      = "0.1.32"
+version      = "0.1.33"
 edition      = "2021"
 # 1.82 (Oct 2024) is the floor — we use `Option::is_none_or` and other
 # stabilizations from that release. See docs/decisions.md.
@@ -105,6 +106,7 @@ whoami = { version = "1", default-features = false }
 # --- Internal crates (relative paths so the workspace builds standalone) ---
 tokenscale-core       = { path = "crates/tokenscale-core",       version = "0.1.0" }
 tokenscale-ingest-cc  = { path = "crates/tokenscale-ingest-cc",  version = "0.1.0" }
+tokenscale-ingest-codex = { path = "crates/tokenscale-ingest-codex", version = "0.1.0" }
 tokenscale-ingest-api = { path = "crates/tokenscale-ingest-api", version = "0.1.0" }
 tokenscale-store      = { path = "crates/tokenscale-store",      version = "0.1.0" }
 tokenscale-server     = { path = "crates/tokenscale-server",     version = "0.1.0" }

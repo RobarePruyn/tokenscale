@@ -202,6 +202,15 @@ pub struct IngestConfig {
     /// name, so directories from different machines never collide.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub statusline_spool_dirs: Option<Vec<PathBuf>>,
+
+    /// Directories to walk for Codex session files (`rollout-*.jsonl`,
+    /// v0.1.33). When unset: `~/.codex/sessions` and
+    /// `~/.codex/archived_sessions`. A directory that does not exist is
+    /// skipped, so a machine without Codex scans nothing. List a synced
+    /// copy of another machine's sessions folder here to include it.
+    /// Codex events never store raw lines, whatever `store_raw` says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_roots: Option<Vec<PathBuf>>,
 }
 
 impl Default for IngestConfig {
@@ -212,6 +221,7 @@ impl Default for IngestConfig {
             claude_code_roots: None,
             scan_interval_seconds: 60,
             statusline_spool_dirs: None,
+            codex_roots: None,
         }
     }
 }
@@ -357,6 +367,20 @@ impl Config {
             vec![default_claude_code_root()?]
         };
         raw.into_iter().map(expand_tilde).collect()
+    }
+
+    /// Codex session roots: the configured list (tilde-expanded), or the
+    /// defaults under `~/.codex`. An empty list scans nothing, so Codex
+    /// ingest can be switched off with `codex_roots = []`.
+    pub fn effective_codex_roots(&self) -> Result<Vec<PathBuf>> {
+        if let Some(roots) = self.ingest.codex_roots.as_ref() {
+            return roots.iter().cloned().map(expand_tilde).collect();
+        }
+        let codex_home = home_directory()?.join(".codex");
+        Ok(vec![
+            codex_home.join("sessions"),
+            codex_home.join("archived_sessions"),
+        ])
     }
 
     /// Every status line spool directory scan should read: this

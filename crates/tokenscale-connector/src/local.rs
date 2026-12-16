@@ -42,8 +42,10 @@ use crate::source::{
 /// Ingest source kind of Claude Code transcripts in `_ingest_file_state`.
 const CLAUDE_CODE_SOURCE: &str = "claude_code";
 
-/// The provider whose rows the rate card lists. Claude Code only runs
-/// Anthropic models.
+/// The provider whose rows the rate card lists, and whose usage every
+/// figure here covers. Claude Code only runs Anthropic models; Codex
+/// usage (provider `openai`, v0.1.33) is kept out of these figures
+/// until it gets its own section (D30).
 const PROVIDER: &str = "anthropic";
 
 /// A session seen in a project directory longer ago than this is not
@@ -285,6 +287,7 @@ impl BudgetDataSource for LocalSource {
             to: query.to,
             session_id: query.session_id.clone(),
             project_id: query.project_id.clone(),
+            provider: Some(PROVIDER.to_owned()),
         };
         let group_by = match grouping {
             UsageGrouping::None => UsageGroupBy::None,
@@ -362,6 +365,7 @@ impl BudgetDataSource for LocalSource {
             to: query.to,
             session_id: query.session_id.clone(),
             project_id: query.project_id.clone(),
+            provider: Some(PROVIDER.to_owned()),
         };
         let rows = session_project_rows(&self.database, &filter)
             .await

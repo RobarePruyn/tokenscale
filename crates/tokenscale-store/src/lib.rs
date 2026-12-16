@@ -30,6 +30,7 @@ mod factors_lookup;
 mod factors_sync;
 mod files;
 mod impact_query;
+mod lineage;
 mod pricing_lookup;
 mod pricing_sync;
 mod queries;
@@ -60,6 +61,7 @@ pub use factors_lookup::{lookup_environmental_factors, lookup_grid_factors};
 pub use factors_sync::{sync_environmental_factors, FactorsSyncSummary};
 pub use pricing_lookup::lookup_pricing;
 pub use pricing_sync::{sync_pricing, PricingSyncSummary};
+pub use lineage::{insert_session_lineage, session_parent};
 pub use impact_query::{aggregate_impact_by_bucket, ImpactByBucketRow, ImpactQueryFactors};
 pub use files::{
     clear_file_state_for_source, delete_events_for_source, get_file_state, most_recent_scan_at,
@@ -238,7 +240,7 @@ mod tests {
         let kinds = list_source_kinds(&database).await?;
         assert_eq!(
             kinds,
-            vec!["admin_api".to_owned(), "claude_code".to_owned()]
+            vec!["admin_api".to_owned(), "claude_code".to_owned(), "codex".to_owned()]
         );
         Ok(())
     }

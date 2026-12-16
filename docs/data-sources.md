@@ -12,8 +12,9 @@
 | -------------- | ---------- | ----------------------------- | ----- | -------------- |
 | `claude_code`  | anthropic  | Claude Code (local JSONL)     | 1     | In progress    |
 | `admin_api`    | anthropic  | Anthropic Admin API           | 2     | Not yet wired  |
+| `codex`        | openai     | Codex (local session files)   | v0.1.33 | Live         |
 
-v2 will add OpenAI, Bedrock cross-vendor, etc., as new rows in `sources` and new crates under `crates/`. No schema migration is needed to add a provider.
+Each further provider is a new row in `sources` and a new crate under `crates/`. Every cost path joins prices on `sources.provider`, so no query changes for a new provider. OpenAI's organization usage and cost endpoints are planned as source `openai_api` (D32 of `roadmap-openai-codex-source.md`).
 
 ---
 
@@ -47,6 +48,35 @@ v2 will add OpenAI, Bedrock cross-vendor, etc., as new rows in `sources` and new
 - Confirm whether `request_id` is consistently present in current Claude Code releases or whether it's introduced at a known version.
 
 These get resolved by inspecting a real `~/.claude/projects/.../*.jsonl` file before the parser is locked in. The result feeds back into this document.
+
+---
+
+## 1b. Codex session files (v0.1.33)
+
+**Path.** `~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<thread id>.jsonl`, and `~/.codex/archived_sessions`. Configurable with `[ingest] codex_roots`.
+
+**Crate.** [`tokenscale-ingest-codex`](../crates/tokenscale-ingest-codex). Decisions D25 to D27 of [`roadmap-openai-codex-source.md`](roadmap-openai-codex-source.md).
+
+**What becomes an event.** Each `token_usage_record` line: one model response. Its `usage` object covers that response alone. The same line's `turn_token_usage` and `thread_token_usage` are running totals and are never stored; a fork's thread total starts at its parent's.
+
+**Field mapping.**
+
+| Event column | From |
+|---|---|
+| `request_id` | `response_id` (the dedupe key) |
+| `input_tokens` | `input_tokens - cached_input_tokens - cache_write_input_tokens` |
+| `cache_read_tokens` | `cached_input_tokens` |
+| `cache_write_5m_tokens` | `cache_write_input_tokens` (a 30-minute write, priced at 1.25x input) |
+| `output_tokens`, `thinking_tokens` | `output_tokens`, `reasoning_output_tokens` (a subset of output) |
+| `session_id` | `thread_id` |
+| `project_id`, `git_branch` | the latest `turn_context` cwd, else `session_meta`; the git branch from `session_meta` |
+| `speed`, `service_tier`, `effort`, `entrypoint` | `fast` when the tier is `priority`; the tier as written; reasoning effort; `originator` |
+
+**What is never stored.** The raw line, prompts, responses, tool output, thread titles, previews and the sign-in file. A chat folder Codex names from the first message (`~/Documents/Codex/<date>/<words>`) is stored as `~/Documents/Codex`. Without raw lines, a parser fix can repair only the responses whose session files are still on disk.
+
+**Rejected records.** A usage record with no response id or time, or with cached plus cache-write tokens above input, or reasoning above output, is counted and skipped, never clamped.
+
+**Other machines.** List a synced copy of another machine's `~/.codex/sessions` in `codex_roots`. The copy carries whole session files, prompts included, between the machines; TokenScale itself stores only the numbers.
 
 ---
 

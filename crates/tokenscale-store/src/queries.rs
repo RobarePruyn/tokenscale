@@ -900,7 +900,8 @@ mod tests {
         let database = fixture_database().await;
         let summary = health_summary(&database).await.unwrap();
         assert_eq!(summary.total_events, 6);
-        assert_eq!(summary.providers, vec!["anthropic".to_owned()]);
+        // Providers come from `sources`; v0.1.33 seeds `codex` (openai).
+        assert_eq!(summary.providers, vec!["anthropic".to_owned(), "openai".to_owned()]);
     }
 
     #[tokio::test]
@@ -908,6 +909,7 @@ mod tests {
         let database = Database::open_in_memory_for_tests().await.unwrap();
         let summary = health_summary(&database).await.unwrap();
         assert_eq!(summary.total_events, 0);
-        assert_eq!(summary.providers, vec!["anthropic".to_owned()]);
+        // Providers come from `sources`; v0.1.33 seeds `codex` (openai).
+        assert_eq!(summary.providers, vec!["anthropic".to_owned(), "openai".to_owned()]);
     }
 }

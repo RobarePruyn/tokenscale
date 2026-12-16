@@ -10,6 +10,23 @@ Newest releases on top. Unreleased changes accumulate under `## Unreleased`.
 
 ---
 
+## v0.1.33, 2026-12-15
+
+**Codex usage, and OpenAI as a second provider.** Phase 1 of `docs/roadmap-openai-codex-source.md` (D24 to D28, signed off 2026-12-15). TokenScale now reads Codex's local session files and prices them at OpenAI's API list rates, beside Claude Code.
+
+- **Codex ingest (D25, D26).** New crate `tokenscale-ingest-codex`, source `codex`, provider `openai`. It reads `rollout-*.jsonl` under `~/.codex/sessions` and `~/.codex/archived_sessions` (configurable with `[ingest] codex_roots`; `[]` switches it off) and stores one event per model response, deduplicated on the response id. `tokenscale scan` and `serve`'s background scan both run it; a machine without Codex scans nothing.
+- **Usage numbers only.** A Codex event never carries a raw line, whatever `store_raw` says: the session files hold prompts, code and tool output. No title or preview is stored either. A chat Codex runs in its own folder, named from the first message, is recorded as `~/Documents/Codex` without that name.
+- **Counting.** OpenAI's input count includes cached and cache-write tokens; the stored input is the uncached part, as for Claude. Reasoning tokens are part of output and are kept as `thinking_tokens`. A forked thread's running total starts at its parent's, so only per-response usage is read, never the totals.
+- **Forks (D27).** A new table, `session_lineage`, links a forked thread to its parent. Each thread keeps its own requests; nothing rolls a parent into a child.
+- **OpenAI prices (D28).** `pricing.toml` 1.8 adds `[providers.openai]`: GPT-6.3 Astra, 6.2 Astra, 6.2 Sol, 6.1 Sol, 6 Sol, 6 Luna and 6 Astra, each from its release date with a dated price, and Fast mode at 2x for GPT-6 Astra, the only model with a dated statement of it. GPT-6.1 Terra and GPT-5.6 Luna have no release-day price on record and stay unpriced. Fast-mode Codex requests on other models are priced at Standard and counted as `events_fast_premium_unsourced`. The long-context rate is not applied: OpenAI's rate card says it does not apply to Codex under a ChatGPT sign-in. Cost is list price, as for Claude; it is not what a ChatGPT plan charges. Details in `docs/cost-methodology.md`.
+- **Claude's figures do not move.** The budget connector, its hook and the `tokenscale budget` commands count Anthropic usage only; Codex gets its own section in phase 2. The dashboard's API takes `provider=openai` or `provider=anthropic`; with the default, `all`, its totals now include Codex. No energy factor exists for the GPT-6 models (D-R18), so Codex events count as missing a factor.
+
+**Migration (FORWARD-ONLY):** `20261215000001_codex_source.sql` adds the `codex` row to `sources` and one table, `session_lineage`. It changes no existing row. A binary older than v0.1.33 refuses to open a database that carries it. Back up first if you may need to go back.
+
+**Tests:** 395 pass (385 at v0.1.32, 10 new: eight for the Codex parser, walker and scan, one pricing test for the OpenAI block, and one cost test that prices Codex events from OpenAI rows only and checks the provider filter; four existing tests updated for the new source row and modifier). Real-database smoke on a copy: migration clean, `quick_check` ok, the two Codex session files on the Studio gave 22 responses (59,709 uncached input, 680,832 cached and 18,088 output tokens, 1.47 USD at list price, one fork linked), a second scan added none, and Claude's 366-day totals in the budget connector were identical before and after (138,300 events, 35,814.37 USD).
+
+---
+
 ## v0.1.32, 2026-12-12
 
 **Price modifiers: fast mode, US-only inference and the Haiku 5.5 long-prompt tier are priced.** Phase 2 of `docs/roadmap-usage-schema-cost-energy.md` (D18 and D19, signed off 2026-12-12). Until now every path priced these requests at the standard rate.

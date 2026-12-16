@@ -1,0 +1,25 @@
+[package]
+name        = "tokenscale-ingest-codex"
+description = "Codex session-file ingester. Reads usage records from ~/.codex/sessions/**/rollout-*.jsonl; never stores conversation content."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+authors.workspace      = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tokenscale-core.workspace  = true
+tokenscale-store.workspace = true
+serde_json.workspace       = true
+thiserror.workspace        = true
+chrono.workspace           = true
+tokio.workspace            = true
+tracing.workspace          = true
+
+[dev-dependencies]
+tempfile = "3"
+sqlx.workspace = true

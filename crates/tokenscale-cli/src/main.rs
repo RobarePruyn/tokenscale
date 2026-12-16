@@ -51,6 +51,7 @@ use tokenscale_ingest_cc::statusline::{
 use tokenscale_ingest_cc::{
     backfill_captures, backfill_usage, run_scan_multi, ScanSummary, DEFAULT_BACKFILL_BATCH_SIZE,
 };
+use tokenscale_ingest_codex::{run_codex_scan, CodexScanSummary, SOURCE_KIND as CODEX_SOURCE};
 use tokenscale_server::{serve, AppState};
 use tokenscale_store::{
     audit_pricing_launch_dates, clear_file_state_for_source, delete_events_for_source,
@@ -614,6 +615,7 @@ async fn command_serve(config_path: &std::path::Path, bind_override: Option<Stri
     let scan_handle = spawn_auto_scan_loop(
         database.clone(),
         config.effective_claude_code_roots()?,
+        config.effective_codex_roots()?,
         config.effective_statusline_spool_dirs()?,
         config.ingest.store_raw,
         config.ingest.scan_interval_seconds,
@@ -807,6 +809,7 @@ fn spawn_cwd_resolver_build(
 fn spawn_auto_scan_loop(
     database: Database,
     claude_code_roots: Vec<std::path::PathBuf>,
+    codex_roots: Vec<std::path::PathBuf>,
     statusline_spool_dirs: Vec<std::path::PathBuf>,
     capture_raw_payloads: bool,
     interval_seconds: u64,
@@ -833,6 +836,11 @@ fn spawn_auto_scan_loop(
                 Err(error) => {
                     warn!(?error, "auto-scan failed; will retry on next interval");
                 }
+            }
+            // Codex session files (v0.1.33): independent of the Claude
+            // Code scan, so a failure in either does not starve the other.
+            if let Err(error) = run_codex_scan(&database, &codex_roots).await {
+                warn!(?error, "codex scan failed; will retry on next interval");
             }
             // Status line spool: independent of the transcript scan, so a
             // failure in either does not starve the other.
@@ -883,6 +891,10 @@ store_raw = true
 # Use when another machine runs `tokenscale statusline --spool-dir <synced
 # path>` and that path syncs here.
 # statusline_spool_dirs = [\"~/SyncedCode/laptop/tokenscale-statusline\"]
+# Codex session folders to scan (usage numbers only; prompts and code are
+# never stored). Defaults to ~/.codex/sessions and ~/.codex/archived_sessions.
+# Set to [] to switch Codex ingest off.
+# codex_roots = [\"~/.codex/sessions\", \"~/.codex-synced/laptop/sessions\"]
 # How often `tokenscale serve` re-runs an incremental scan in the background,
 # in seconds. The first scan runs at startup; the interval governs subsequent
 # runs. Set to 0 to disable auto-scan and run `tokenscale scan` manually.
@@ -1019,12 +1031,14 @@ async fn command_scan(config_path: &std::path::Path, mode: ScanMode) -> Result<(
         let cleared = clear_file_state_for_source(&database, CLAUDE_CODE_SOURCE)
             .await
             .context("clearing file_state for rebuild")?;
+        let deleted_codex_events = reset_codex_source(&database, true).await?;
         warn!(
             deleted_events,
             deleted_tool_uses,
             deleted_tool_results,
             deleted_file_snapshots,
             deleted_session_commits,
+            deleted_codex_events,
             cleared_file_state_rows = cleared,
             "--rebuild: all CC-source tables wiped; re-parsing from scratch"
         );
@@ -1032,6 +1046,7 @@ async fn command_scan(config_path: &std::path::Path, mode: ScanMode) -> Result<(
         let cleared = clear_file_state_for_source(&database, CLAUDE_CODE_SOURCE)
             .await
             .context("clearing file_state for rescan")?;
+        reset_codex_source(&database, false).await?;
         // Re-parsing every file is also the moment to re-read every
         // Bash tool_use for commits (the pre-v0.1.29 behavior on each
         // scan), so a rescan repairs anything an incremental pass missed.
@@ -1082,6 +1097,11 @@ async fn command_scan(config_path: &std::path::Path, mode: ScanMode) -> Result<(
         );
     }
 
+    let codex: CodexScanSummary = run_codex_scan(&database, &config.effective_codex_roots()?)
+        .await
+        .context("running Codex scan")?;
+    print_codex_summary(&codex);
+
     let spool_dirs = config.effective_statusline_spool_dirs()?;
     let spool = ingest_statusline_spool(&database, &spool_dirs)
         .await
@@ -1093,6 +1113,48 @@ async fn command_scan(config_path: &std::path::Path, mode: ScanMode) -> Result<(
         );
     }
     Ok(())
+}
+
+/// `--rescan` and `--rebuild` for the Codex source: forget which files
+/// were read, and on a rebuild also delete its events. Codex events
+/// carry no raw line, so a rebuild restores only the responses whose
+/// session files are still on disk. Returns the events deleted.
+async fn reset_codex_source(database: &Database, delete_events: bool) -> Result<u64> {
+    let deleted = if delete_events {
+        delete_events_for_source(database, CODEX_SOURCE)
+            .await
+            .context("deleting codex events")?
+    } else {
+        0
+    };
+    clear_file_state_for_source(database, CODEX_SOURCE)
+        .await
+        .context("clearing codex file_state")?;
+    Ok(deleted)
+}
+
+/// One line for `tokenscale scan` about Codex; silent on a machine
+/// with no Codex session files.
+fn print_codex_summary(codex: &CodexScanSummary) {
+    if codex.files_seen == 0 {
+        return;
+    }
+    let problems = if codex.records_rejected > 0 || codex.lines_malformed > 0 {
+        format!(
+            "; {} usage record(s) refused, {} unreadable line(s)",
+            codex.records_rejected, codex.lines_malformed
+        )
+    } else {
+        String::new()
+    };
+    println!(
+        "Codex: {} session file(s) seen, {} parsed. {} new response(s), {} duplicates skipped, {} fork(s) linked{problems}.",
+        codex.files_seen,
+        codex.files_parsed,
+        codex.events_inserted,
+        codex.events_duplicates,
+        codex.forks_linked,
+    );
 }
 
 /// Implementation of `tokenscale statusline`.

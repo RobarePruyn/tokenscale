@@ -191,6 +191,7 @@ Notable fields:
 | `ingest.store_raw` | Persist the full JSONL payload. See Privacy above. | `true` |
 | `ingest.claude_code_roots` | List of directories to walk for Claude Code JSONL session logs. List multiple paths for multi-machine setups (see [Multi-machine setup](#multi-machine-setup) below). | `["~/.claude/projects"]` (auto-detected) |
 | `ingest.scan_interval_seconds` | How often `tokenscale serve` re-scans in the background. `0` disables auto-scan. | `60` |
+| `ingest.codex_roots` | Directories to walk for Codex session files (`rollout-*.jsonl`). Only usage numbers are stored, never prompts or code. `[]` switches Codex ingest off. See [data-sources.md](docs/data-sources.md). | `["~/.codex/sessions", "~/.codex/archived_sessions"]` |
 | `ingest.statusline_spool_dirs` | Extra status line spool directories to read, beyond this machine's own. See [Subscription utilization capture](#subscription-utilization-capture). | (unset) |
 | `budget.*` | Thresholds and policy note for the budget connector. See [Budget connector](#budget-connector). | (see section) |
 | `collector.*` | Background reads of Claude Code's usage report. See [Usage report collector](#usage-report-collector). | off |

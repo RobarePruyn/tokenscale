@@ -213,7 +213,8 @@ fallback_pue = 1.15
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["status"], "ok");
         assert_eq!(body["total_events"], 0);
-        assert_eq!(body["providers"], serde_json::json!(["anthropic"]));
+        // v0.1.33 seeds the `codex` source under provider `openai`.
+        assert_eq!(body["providers"], serde_json::json!(["anthropic", "openai"]));
         // Pricing block from the test fixture.
         assert_eq!(body["pricing"]["schema_version"], 1);
         assert_eq!(body["pricing"]["file_status"], "production");

@@ -54,6 +54,26 @@ A fast-mode event whose model and date have no fast-mode row is priced at the st
 
 All four pricing paths (the impact aggregate, the session list, and the budget connector's usage cells and latest request) build their cost from one set of SQL fragments in `crates/tokenscale-store/src/cost_sql.rs`. A test prices one fixture through every path and requires the same total.
 
+#### OpenAI prices for Codex (v0.1.33, D28)
+
+Codex usage is priced from `[providers.openai]` in `pricing.toml`, at OpenAI's API list rates, the same counterfactual as for Claude Code: what the tokens would cost through the API, not what a ChatGPT plan charges. Every row has a dated price at release (API changelog and launch posts, accessed 2026-12-15).
+
+| Model | From | Input | Cached input | Output |
+|---|---|---|---|---|
+| GPT-6.3 Astra | 2026-12-11 | 8.00 | 0.40 | 40.00 |
+| GPT-6.2 Astra | 2026-11-17 | 8.00 | 0.40 | 40.00 |
+| GPT-6.2 Sol | 2026-11-17 | 2.00 | 0.10 | 10.00 |
+| GPT-6.1 Sol | 2026-09-29 | 2.00 | 0.10 | 10.00 |
+| GPT-6 Sol | 2026-09-22 | 2.00 | 0.20 | 10.00 |
+| GPT-6 Luna | 2026-09-22 | 0.10 | 0.01 | 0.50 |
+| GPT-6 Astra | 2026-09-03 | 10.00 | 1.00 | 50.00 |
+
+- **Cache writes**: 1.25x input for the default 30-minute lifetime (held in the `cache_write_5m_multiplier` column) and 2.5x for 12 hours (in `cache_write_1h_multiplier`, unused while Codex reports no lifetime). OpenAI's Enterprise rate card says "Codex does not charge for cache writes"; they are priced at list here anyway, so the figure stays an API counterfactual. Every Codex response seen so far reports zero cache writes.
+- **Fast mode** (Codex records it as `priority`): 2x every rate on today's pricing page, for every model above. Only GPT-6 Astra has a dated statement of it (launch post, 2026-09-03), so only it has a modifier row; Fast requests on the others are priced at Standard and counted as `events_fast_premium_unsourced`.
+- **Long context** (over 272,000 input tokens: 2x input, 1.5x output) is not applied. The Enterprise rate card says it "Does not apply to Codex when you sign in with ChatGPT".
+- **Unpriced**: GPT-6.1 Terra and GPT-5.6 Luna, for want of a release-day price. Their events count as missing pricing.
+- **Not checked nightly.** The drift detector reads Anthropic's page only. The OpenAI rows were checked by hand on 2026-12-15; extending the detector is phase 4 of the roadmap.
+
 ### 3. Subscription pro-rating: flat daily
 
 Manually-declared subscriptions are pro-rated as `monthly_usd × overlap_days / 30`, where `overlap_days` is the number of days the subscription's `[from, to]` overlaps the dashboard's window. No billing-cycle alignment, no leap-year correction, `30` is hard-coded as `AVERAGE_DAYS_PER_MONTH`. Cheap and intuitive; less correct than aligning to actual billing dates.
@@ -72,6 +92,7 @@ The "Cache hits" strip's `~$Y saved` figure assumes Anthropic's published cache-
 - **Anthropic Admin API ingest** — designed but unbuilt; would let users with org-tier accounts cross-check imported billing against actual API spend.
 - **Multi-currency** — USD only. CSV imports in other currencies are not converted.
 - **Bedrock / Vertex AI** — third-party hosting markups aren't separated from list rates.
+- **ChatGPT plan charges for Codex**: Codex usage is priced at OpenAI's API list rates. A ChatGPT plan's fee is recorded as a subscription, like a Claude plan.
 
 ---
 
@@ -84,6 +105,16 @@ UTC. All `date(occurred_at)` extraction in the SQL aggregation uses UTC YYYY-MM-
 ## Corrections log
 
 This section dates every correction applied to the cost factor file (`pricing.toml`). It is the cost-side analog to `docs/research-log.md`. Append-only; never rewrite or delete an entry.
+
+### 2026-12-15: v0.1.33, OpenAI prices for Codex
+
+**What changed**: `pricing.toml` 1.7 to 1.8. A new `[providers.openai]` block with seven models and one Fast-mode modifier; see "OpenAI prices for Codex" above. No Anthropic row changed.
+
+**Why**: Codex usage is ingested from v0.1.33 (`roadmap-openai-codex-source.md`, D28).
+
+**Impact**: no change to any Claude figure. On the maintainer's database, the 22 Codex responses of 2026-12-14 (GPT-6.3 Astra) price at 1.47 USD.
+
+**Not written**: GPT-6.1 Terra and GPT-5.6 Luna rows; Fast-mode rows for every model but GPT-6 Astra; long-context rates.
 
 ### 2026-12-12: v0.1.32, price modifiers (fast mode, US-only inference, Haiku 5.5 long prompts)
 
