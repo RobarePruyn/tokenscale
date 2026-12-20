@@ -1,0 +1,128 @@
+{
+  "tools": [
+    {
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Current subscription utilization. Every limit Claude Code reports: the five-hour and seven-day windows and any per-model weekly limit, each with percent used, time to reset, when the figure was last known current, burn rate, the projection at reset on both the recent-burn and window-average basis, and the burn rate that would keep it under the critical threshold. Names the limit that binds and returns one pressure level (none, watch, high, critical) with advice on subagent model and effort, plus the operator's policy. A window with no usable reading is still listed, with a status and the reason. Call before starting heavy work (large refactors, many subagents, long research) and when deciding which model a subagent should use. Percentages only, account-wide.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "description": "This Claude Code session's id. The tokenscale hook prints it into context at session start. Omit to let the server infer the session from the project directory, which can pick the wrong one when several sessions share a directory.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "budget_status",
+      "title": "Subscription budget status"
+    },
+    {
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "What one session has cost at API list price: total, by model, the share spent by subagents, and any metered fast-mode share. With hours or since, only that recent period. Also the size of the session's context at its latest main-thread request, the number of requests in the period, and the mean and latest cost per request, which prices one more turn of a loop or one more review. Cost follows context size times number of requests far more than output volume.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "hours": {
+            "description": "How many hours back from now. Give at most one of days, hours, since.",
+            "maximum": 8784,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "session_id": {
+            "description": "This Claude Code session's id. The tokenscale hook prints it into context at session start. Omit to let the server infer the session from the project directory, which can pick the wrong one when several sessions share a directory.",
+            "type": "string"
+          },
+          "since": {
+            "description": "Start of the period as an RFC 3339 timestamp, e.g. 2026-12-07T09:00:00Z. Give at most one of days, hours, since.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "session_cost",
+      "title": "Cost of this session"
+    },
+    {
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "List-price cost and tokens over a recent period, grouped by model, by project, or by session. group_by=session with hours answers which sessions drove the last few hours of burn: each row carries the session id, its project directory, its models, and its share of the period's cost. Several sessions can share one project directory, so project grouping cannot answer that.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "days": {
+            "description": "How many days back from now. Default 7 when hours and since are absent.",
+            "maximum": 366,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "group_by": {
+            "description": "Default model.",
+            "enum": [
+              "model",
+              "project",
+              "session"
+            ],
+            "type": "string"
+          },
+          "hours": {
+            "description": "How many hours back from now. Give at most one of days, hours, since.",
+            "maximum": 8784,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "limit": {
+            "description": "Rows to return before the rest are rolled into one. Default 10.",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "project": {
+            "description": "Only this project (its working directory path, as shown by group_by=project).",
+            "type": "string"
+          },
+          "since": {
+            "description": "Start of the period as an RFC 3339 timestamp, e.g. 2026-12-07T09:00:00Z. Give at most one of days, hours, since.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "usage_summary",
+      "title": "Usage over a period"
+    },
+    {
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Current list prices for the model aliases (haiku, sonnet, opus, fable) and how many times more each costs than the cheapest, at this account's recent token mix. The four aliases are always returned. Use when choosing a subagent model.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "models": {
+            "description": "Full model ids to include beside the aliases, e.g. claude-opus-4-1. The aliases need not be listed.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "name": "model_rates",
+      "title": "Model prices and relative cost"
+    }
+  ]
+}

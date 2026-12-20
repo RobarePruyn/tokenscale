@@ -75,3 +75,6 @@ Temporary Items
 # --- Python bytecode (detector scripts) ---
 __pycache__/
 *.pyc
+
+# --- Plugin eval results ---
+plugin/evals/results/

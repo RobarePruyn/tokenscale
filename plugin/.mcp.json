@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "tokenscale": {
+      "command": "tokenscale",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}
