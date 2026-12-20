@@ -148,6 +148,20 @@ class ParseCacheMultipliersTests(unittest.TestCase):
     def test_cache_write_1h_is_2x(self):
         self.assertEqual(self.multipliers["cache_write_1h"], 2.0)
 
+    def test_cache_read_range_reads_the_default_upper_bound(self):
+        # Wording on the live page from 2026-12-18 (Issue #18): the row
+        # gives a range and a table below it lists the per-model exceptions.
+        page = (
+            "| 5-minute cache write | 1.25x base input price | Cache valid for 5 minutes |\n"
+            "| 1-hour cache write | 2x base input price | Cache valid for 1 hour |\n"
+            "| Cache read (hit) | 0.025x to 0.1x base input price | Same duration as the preceding write |\n"
+            "| Claude Fable 5.2 and Claude Mythos 5.2 | 0.025x | $0.20 USD |\n"
+        )
+        multipliers = detector.parse_cache_multipliers(page)
+        self.assertEqual(multipliers["cache_read"], 0.1)
+        self.assertEqual(multipliers["cache_write_5m"], 1.25)
+        self.assertEqual(multipliers["cache_write_1h"], 2.0)
+
 
 class ParseFailureGuardTests(unittest.TestCase):
     """If Anthropic restructures the page, the detector must report a

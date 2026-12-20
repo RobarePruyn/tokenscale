@@ -291,6 +291,12 @@ def parse_cache_multipliers(markdown_or_html: str) -> dict[str, float]:
         1-hour cache write   2x   base input price  Cache valid for 1 hour
         Cache read (hit)     0.1x base input price  Same duration ...
 
+    Since 2026-12-18 the cache-read row gives a range, "0.025x to 0.1x
+    base input price", with the per-model exceptions in a table below it.
+    The upper bound is the default multiplier, so that is what is read;
+    the exceptions are already checked per model against the Model pricing
+    table and CACHE_READ_MULTIPLIER_OVERRIDES.
+
     Returns {"cache_read": 0.1, "cache_write_5m": 1.25, "cache_write_1h": 2.0}.
     Raises ParseFailure on missing values.
     """
@@ -298,7 +304,7 @@ def parse_cache_multipliers(markdown_or_html: str) -> dict[str, float]:
     patterns = {
         "cache_write_5m": r"5-minute cache write\s*([\d.]+)x",
         "cache_write_1h": r"1-hour cache write\s*([\d.]+)x",
-        "cache_read": r"Cache read\s*\(hit\)\s*([\d.]+)x",
+        "cache_read": r"Cache read\s*\(hit\)\s*(?:[\d.]+x\s+to\s+)?([\d.]+)x",
     }
     result: dict[str, float] = {}
     for key, pat in patterns.items():

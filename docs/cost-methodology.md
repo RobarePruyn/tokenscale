@@ -224,6 +224,8 @@ The companion to the cost-side time-anchoring item on the [open research queue](
 
 **Fetch target (2026-10-07):** the detector fetches the page's markdown source at the same path plus `.md`, not the rendered HTML. On 2026-10-07 the rendered page became a current-lineup view with a two-level header, a description cell between the model name and its prices, and reordered columns (input, output, 5m write, 1h write, cache read). A fixed-cell-order parser would have assigned rates to the wrong columns without raising, which is worse than the parse failure it did raise. The markdown source keeps the documented column order and lists every model, including legacy rows, and matches the test fixture's shape.
 
+**Cache-read range (2026-12-19, Issue #18):** on 2026-12-18 the Prompt caching table changed its cache-read row from "0.1x base input price" to "0.025x to 0.1x base input price" and moved the per-model exceptions into a table below it (Fable 5.2, Mythos 5.2, Fable 5.1 and Mythos 5.1 at 0.025x; Opus 5.5 and Sonnet 5.5 at 0.05x; all other models 0.1x). No rate changed: every per-model price on the page still matched `pricing.toml`. The detector had read the first number in the row, 0.025, as the default multiplier. It now reads the upper bound of a range. This was a parser fix, so `pricing.toml` and the Corrections log are unchanged.
+
 ### What the detector validates
 
 1. **Per-model base rates**. `input_usd_per_mtok` and `output_usd_per_mtok` in `pricing.toml` must match the `Base Input Tokens` and `Output Tokens` columns of Anthropic's `Model pricing` table.
