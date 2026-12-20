@@ -15,6 +15,7 @@ workspace = true
 tokenscale-core.workspace      = true
 tokenscale-store.workspace     = true
 tokenscale-ingest-cc.workspace = true
+tokenscale-ingest-codex.workspace = true
 serde.workspace                = true
 serde_json.workspace           = true
 thiserror.workspace            = true

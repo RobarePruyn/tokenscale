@@ -10,6 +10,24 @@ Newest releases on top. Unreleased changes accumulate under `## Unreleased`.
 
 ---
 
+## v0.1.34, 2026-12-20
+
+**Codex limits beside Claude's.** Phase 2 of `docs/roadmap-openai-codex-source.md` (D29 and D30, signed off 2026-12-15). Codex writes the account's limit state after every response; TokenScale now keeps it and reports it in a section of its own.
+
+- **Limit readings (D29).** The Codex scan stores each reported window as a `rate_limit_snapshots` row with provider `openai` and source `codex_session`. A window is identified by its length, not by Codex's labels: 300 minutes is `five_hour`, 10,080 minutes is `seven_day`. Any other length is stored as `unknown`, with the length as its scope, and is never projected. A limit other than the account's own (`limit_id` not `codex`) is kept as a separate window. Readings that cannot be read (no time, no length, a negative percentage) are counted and skipped.
+- **A separate section (D30).** `budget_status` gains an `openai` section when Codex readings exist: Codex's windows, each assessed like Claude's, with its own pressure level, pressure driver and stale flag. Nothing in it reaches Claude's answer: `pressure`, `pressure_driver`, `stale`, the advice and the hook's notices are computed from Claude's readings alone, and a test requires the answer with the section removed to equal the answer without Codex. The section names no model to route subagents to. An account without Codex sees no change.
+- **Freshness.** A Codex reading is as old as the last Codex response. When Codex is idle its windows are reported as stale, or as reset since they were read, with the reason. `budget_status` reads the Codex session files itself before answering (a `stat` per file when nothing changed), so the section does not wait for `serve`.
+- **Usage by provider.** `usage_summary` takes `provider` (`anthropic`, `openai` or `all`) and `group_by: "provider"`. The default is still Claude only, so existing figures do not move; grouping by provider counts every provider unless one is named. `tokenscale budget usage-summary` takes `--provider`.
+- **A wrong note removed.** Codex session files carry no subagent flag. Codex events are no longer counted as "ingested before the subagent flag was captured", so the advice to run `tokenscale backfill captures` no longer appears for them.
+
+**Not stored:** Codex's plan type, credit balance and limit-reached flags. Nothing reads them yet.
+
+**Migration (FORWARD-ONLY):** `20261220000001_codex_limits.sql` adds a `provider` column to `rate_limit_snapshots` (existing rows become `anthropic`), widens that table's unique index to include it, and clears the Codex rows of `_ingest_file_state` so the next scan reads the Codex session files again and picks up their limit readings; responses already stored are skipped as duplicates. It changes no reading and no event. A binary older than v0.1.34 refuses to open a database that carries it. Back up first if you may need to go back.
+
+**Tests:** 402 pass (395 at v0.1.33, 7 new: two for the limit parser, one for unknown window lengths, one that keeps the two providers' windows apart in the store, and three for the tools: the separate section, stale Codex readings, and the provider option; two existing tests extended). Real-database smoke on a copy: migration clean, `quick_check` ok; the six Codex session files on the Studio gave 202 limit readings (101 reports, two windows each) and no new responses; a second scan added nothing. Claude's usage since 2026-01-01 was identical with 0.1.33 and with this build (143,236 events, 36,314.14 USD), and `budget_status` differed only by the new section. Clippy adds no warning.
+
+---
+
 ## v0.1.33, 2026-12-15
 
 **Codex usage, and OpenAI as a second provider.** Phase 1 of `docs/roadmap-openai-codex-source.md` (D24 to D28, signed off 2026-12-15). TokenScale now reads Codex's local session files and prices them at OpenAI's API list rates, beside Claude Code.

@@ -10,6 +10,7 @@
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::SqliteRow;
 use sqlx::Row;
+use tokenscale_core::rate_limit::PROVIDER_ANTHROPIC;
 use tokenscale_core::RateLimitReading;
 
 use crate::error::Result;
@@ -21,8 +22,8 @@ const INSERT_SQL: &str = "
         source, fresh_at, scope, is_active, severity,
         model, cc_version, project_dir, fast_mode, effort,
         reported_session_cost_usd, session_duration_ms, session_api_duration_ms,
-        spend_used_usd, spend_limit_usd, spend_period
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        spend_used_usd, spend_limit_usd, spend_period, provider
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ";
 
 const READING_COLUMNS: &str = "
@@ -32,10 +33,21 @@ const READING_COLUMNS: &str = "
     s.reported_session_cost_usd, s.session_duration_ms, s.session_api_duration_ms,
     s.spend_used_usd, s.spend_limit_usd, s.spend_period";
 
-/// Insert readings idempotently in one transaction. Returns how many
-/// rows landed; the rest were already present.
+/// Insert Claude Code readings idempotently in one transaction. Returns
+/// how many rows landed; the rest were already present.
 pub async fn insert_rate_limit_readings(
     database: &Database,
+    readings: &[RateLimitReading],
+) -> Result<usize> {
+    insert_provider_rate_limit_readings(database, PROVIDER_ANTHROPIC, readings).await
+}
+
+/// Insert one provider's readings idempotently in one transaction
+/// (D29). A reading belongs to the provider whose limit it measures,
+/// and no reader ever mixes two providers.
+pub async fn insert_provider_rate_limit_readings(
+    database: &Database,
+    provider: &str,
     readings: &[RateLimitReading],
 ) -> Result<usize> {
     if readings.is_empty() {
@@ -67,6 +79,7 @@ pub async fn insert_rate_limit_readings(
             .bind(reading.spend_used_usd)
             .bind(reading.spend_limit_usd)
             .bind(reading.spend_period.as_deref())
+            .bind(provider)
             .execute(&mut *transaction)
             .await?;
         if result.rows_affected() > 0 {
@@ -134,19 +147,29 @@ fn reading_from_row(row: &SqliteRow) -> Result<RateLimitReading> {
     })
 }
 
-/// The most current reading of each window (a window is a name plus a
-/// scope), across every session, host, and source. Utilization is
-/// account-wide, so the reading last known to be current is the best
-/// estimate whoever made it. A reading whose age is known beats one
-/// whose age is not (D13).
+/// The most current Claude Code reading of each window (a window is a
+/// name plus a scope), across every session, host, and source.
+/// Utilization is account-wide, so the reading last known to be current
+/// is the best estimate whoever made it. A reading whose age is known
+/// beats one whose age is not (D13).
 pub async fn latest_rate_limit_readings(database: &Database) -> Result<Vec<RateLimitReading>> {
+    latest_provider_rate_limit_readings(database, PROVIDER_ANTHROPIC).await
+}
+
+/// The most current reading of each of one provider's windows (D29).
+pub async fn latest_provider_rate_limit_readings(
+    database: &Database,
+    provider: &str,
+) -> Result<Vec<RateLimitReading>> {
     let rows = sqlx::query(&format!(
         "SELECT {READING_COLUMNS}
            FROM rate_limit_snapshots s
-          WHERE s.id = (
+          WHERE s.provider = ?
+            AND s.id = (
                 SELECT newest.id
                   FROM rate_limit_snapshots newest
-                 WHERE newest.limit_window = s.limit_window
+                 WHERE newest.provider = s.provider
+                   AND newest.limit_window = s.limit_window
                    AND COALESCE(newest.scope, '') = COALESCE(s.scope, '')
                  ORDER BY (newest.fresh_at IS NULL) ASC,
                           COALESCE(newest.fresh_at, newest.observed_at) DESC,
@@ -154,6 +177,7 @@ pub async fn latest_rate_limit_readings(database: &Database) -> Result<Vec<RateL
                  LIMIT 1)
           ORDER BY s.limit_window, s.scope"
     ))
+    .bind(provider)
     .fetch_all(database.pool())
     .await?;
 
@@ -258,6 +282,48 @@ mod tests {
 
         let latest = latest_rate_limit_readings(&database).await.unwrap();
         assert_eq!(latest, batch);
+    }
+
+    #[tokio::test]
+    async fn providers_never_share_a_window() {
+        use tokenscale_core::rate_limit::{PROVIDER_OPENAI, SOURCE_CODEX_SESSION};
+
+        let database = Database::open_in_memory_for_tests().await.unwrap();
+        let claude = reading(WINDOW_FIVE_HOUR, 0, 80.0, "s1");
+        // Same session id, window and instant: only the provider differs.
+        let mut codex = reading(WINDOW_FIVE_HOUR, 0, 12.0, "s1");
+        codex.source = SOURCE_CODEX_SESSION.to_owned();
+        let mut codex_later = codex.clone();
+        codex_later.observed_at = Utc.with_ymd_and_hms(2026, 12, 5, 12, 30, 0).unwrap();
+        codex_later.fresh_at = Some(codex_later.observed_at);
+        codex_later.used_pct = 15.0;
+
+        assert_eq!(
+            insert_rate_limit_readings(&database, std::slice::from_ref(&claude)).await.unwrap(),
+            1
+        );
+        let codex_rows = [codex.clone(), codex_later.clone()];
+        assert_eq!(
+            insert_provider_rate_limit_readings(&database, PROVIDER_OPENAI, &codex_rows)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            insert_provider_rate_limit_readings(&database, PROVIDER_OPENAI, &codex_rows)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // The newer Codex reading does not displace Claude's.
+        assert_eq!(latest_rate_limit_readings(&database).await.unwrap(), vec![claude]);
+        assert_eq!(
+            latest_provider_rate_limit_readings(&database, PROVIDER_OPENAI)
+                .await
+                .unwrap(),
+            vec![codex_later]
+        );
     }
 
     #[tokio::test]

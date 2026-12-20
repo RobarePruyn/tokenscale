@@ -534,6 +534,9 @@ source_accessed_at        = \"2026-12-15\"
             .unwrap();
         assert_eq!(openai.iter().map(|row| row.events).sum::<i64>(), 4);
         assert!(close(openai.iter().map(|row| row.cost_usd).sum(), codex_total));
+        // Codex files carry no subagent flag, so its absence is not a
+        // capture waiting for a backfill.
+        assert_eq!(openai.iter().map(|row| row.events_missing_captures).sum::<i64>(), 0);
 
         let latest = session_latest_request(&database, "thread-a").await.unwrap().unwrap();
         assert_eq!(latest.model, "claude-opus-4-8");

@@ -74,6 +74,8 @@ These get resolved by inspecting a real `~/.claude/projects/.../*.jsonl` file be
 
 **What is never stored.** The raw line, prompts, responses, tool output, thread titles, previews and the sign-in file. A chat folder Codex names from the first message (`~/Documents/Codex/<date>/<words>`) is stored as `~/Documents/Codex`. Without raw lines, a parser fix can repair only the responses whose session files are still on disk.
 
+**Limit readings (v0.1.34).** Each `token_count` message carries `rate_limits`: the account's limit state after that response. Each window in it (`primary`, `secondary`) becomes one `rate_limit_snapshots` row with provider `openai` and source `codex_session`, timed at the message. The window is named by its length: 300 minutes is `five_hour`, 10,080 is `seven_day`, anything else `unknown` with the length as its scope. `plan_type`, `credits` and the limit-reached flags are not stored. The budget tools report these readings in their own `openai` section and never mix them with Claude's (D29, D30).
+
 **Rejected records.** A usage record with no response id or time, or with cached plus cache-write tokens above input, or reasoning above output, is counted and skipped, never clamped.
 
 **Other machines.** List a synced copy of another machine's `~/.codex/sessions` in `codex_roots`. The copy carries whole session files, prompts included, between the machines; TokenScale itself stores only the numbers.

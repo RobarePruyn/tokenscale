@@ -26,6 +26,27 @@ pub const WINDOW_SPEND_LIMIT: &str = "spend_limit";
 /// reading's `scope`.
 pub const WINDOW_SEVEN_DAY_MODEL: &str = "seven_day_model";
 
+/// A window whose length this build has no name for. Its length, in
+/// words, is the reading's `scope`, and it is never projected.
+pub const WINDOW_UNKNOWN: &str = "unknown";
+
+/// The window name for a length in minutes, when there is one. Codex
+/// labels its windows `primary` and `secondary`; the length is what
+/// says which is which (D29).
+#[must_use]
+pub fn window_for_minutes(minutes: i64) -> Option<&'static str> {
+    match minutes {
+        300 => Some(WINDOW_FIVE_HOUR),
+        10_080 => Some(WINDOW_SEVEN_DAY),
+        _ => None,
+    }
+}
+
+/// Provider whose limits Claude Code reports.
+pub const PROVIDER_ANTHROPIC: &str = "anthropic";
+/// Provider whose limits Codex reports.
+pub const PROVIDER_OPENAI: &str = "openai";
+
 /// Whether Claude Code's usage report is the authority on this window,
 /// so that a report which does not list it means it does not apply.
 /// True of the subscription windows only. A gateway spend limit, or a
@@ -40,6 +61,9 @@ pub fn usage_report_covers(window: &str) -> bool {
 pub const SOURCE_STATUSLINE: &str = "statusline";
 /// Reading taken from Claude Code's usage report by the collector.
 pub const SOURCE_USAGE_REPORT: &str = "usage_report";
+/// Reading taken from a Codex session file, where each response is
+/// followed by the account's limit state (v0.1.34).
+pub const SOURCE_CODEX_SESSION: &str = "codex_session";
 
 fn default_source() -> String {
     SOURCE_STATUSLINE.to_owned()

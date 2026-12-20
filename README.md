@@ -317,9 +317,9 @@ It offers four read-only tools:
 
 | Tool | Answers |
 |---|---|
-| `budget_status` | Every limit Claude Code reports (five-hour, seven-day, per-model weekly): percent used, time to reset, burn rate, projected percent at reset on two bases, which limit binds, a pressure level, and advice on subagent model and effort |
+| `budget_status` | Every limit Claude Code reports (five-hour, seven-day, per-model weekly): percent used, time to reset, burn rate, projected percent at reset on two bases, which limit binds, a pressure level, and advice on subagent model and effort. When Codex is in use, its own limits appear in a separate `openai` section that never changes the pressure level |
 | `session_cost` | What one session has cost at API list price, by model, with the share spent by subagents, the context size and cost of its latest request, and any metered fast-mode share. `hours` or `since` limits it to a recent period |
-| `usage_summary` | Cost and tokens over the last N days or hours, by model, by project, or by session |
+| `usage_summary` | Cost and tokens over the last N days or hours, by model, by project, by session, or by provider. Claude only unless `provider` says `openai` or `all` |
 | `model_rates` | Prices of the `haiku`, `sonnet`, `opus` and `fable` aliases and how many times more each costs than the cheapest, at your own recent token mix |
 
 **The nudge.** `tokenscale hook` puts one short notice into the thread's context when something crosses a threshold: a window passes 70 percent, then 90; a window becomes projected to run out before it resets; or the session passes $25 at list price, and again at each doubling. Each is said once. It also tells the thread its own session id, which the tools use to pick the right session when several share a directory. On every other prompt it prints nothing. A reading whose age is unknown never triggers a notice. Add to `~/.claude/settings.json`:

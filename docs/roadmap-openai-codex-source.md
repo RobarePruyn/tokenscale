@@ -1,6 +1,6 @@
 # OpenAI as a second provider: Codex usage, prices and limits
 
-**Status:** D24 to D31 and D-R18 signed off by the maintainer 2026-12-15, as recommended. D32 (OpenAI API usage) was added the same day at the maintainer's request and approved. Phase 1 built as v0.1.33 on 2026-12-15, not committed (section 7).
+**Status:** D24 to D31 and D-R18 signed off by the maintainer 2026-12-15, as recommended. D32 (OpenAI API usage) was added the same day at the maintainer's request and approved. Phase 1 released as v0.1.33 on 2026-12-19 (section 7). Phase 2 built as v0.1.34 on 2026-12-20, not committed (section 8).
 
 **Origin:** the maintainer asked on 2026-12-15 to integrate OpenAI (ChatGPT and Codex). Steward (the Mediacast coordination session) supplied scoping notes written 2026-12-14 and its requirements on 2026-12-15. Points taken from those notes are marked "Steward"; the others were checked here against the code, the files on disk or OpenAI's pages.
 
@@ -214,3 +214,29 @@ Built 2026-12-15. Crate `tokenscale-ingest-codex`, migration `20261215000001_cod
 **Release gate (smoke on a copy of the production database, 2026-12-15):** migration applied, `quick_check` ok. With Claude Code roots pointed at an empty folder, so the Claude rows stayed fixed: the two Codex session files gave 22 responses, 59,709 uncached input, 680,832 cached input and 18,088 output tokens, 59 reasoning tokens, no raw line, one fork linked, two threads (one in the Platform-astra worktree, one in `~/Documents/Codex`). A second scan added nothing. The dashboard API priced the threads at 1.02 and 0.45 USD. The budget connector's 366-day totals were identical before (0.1.32) and after: 138,300 events, 35,814.37 USD, and the same fast and subagent shares. 395 tests pass; clippy adds no warning; the drift detector's tests and a live run pass.
 
 **Seen, not changed:** the sessions API reports `co2eG: 0.0` for a Codex thread whose energy is `null` (all events missing a factor). A zero there reads as "no emissions" rather than "unknown". Whether the dashboard shows it that way was not checked; it applies to any unfactored model, and belongs with D-R18.
+
+## 8. Phase 2 build (v0.1.34)
+
+Built 2026-12-20. Migration `20261220000001_codex_limits` (forward-only), limit readings in `tokenscale-ingest-codex`, provider-aware readers in `tokenscale-store`, the `openai` section in `budget_status`, and `provider` in `usage_summary`.
+
+**Sampled first.** The six session files on the Studio (2026-12-14 to 2026-12-18) hold 101 `token_count` messages. Every one carries `rate_limits` with `limit_id: "codex"`, a `primary` window of 300 minutes and a `secondary` of 10,080, each with `used_percent` and `resets_at` in epoch seconds, plus `plan_type: "plus"` and a `credits` block. Readings from threads running at the same time rise in step, so the figure is account-wide, as D29 assumed. `resets_at` varies by a second between threads; the existing same-instance rule (within a minute) covers it.
+
+**Choices made while building, for the maintainer to confirm:**
+
+1. **The provider is an argument, not a field of the reading.** The store's insert and read functions take the provider; the existing Claude functions call them with `anthropic`. Every reader therefore names one provider, and no call can return both.
+2. **The migration makes the next scan re-read the Codex files.** v0.1.33 had already marked them as read. Clearing their `_ingest_file_state` rows brings the limit readings in without a manual `scan --rescan`, which would also re-read every Claude Code transcript.
+3. **`budget_status` reads the Codex files itself.** This changes choice 7 of section 7 for limits: the connector now runs the Codex scan when a tool asks for Codex's limits, so the section is current without `serve`. New Codex responses found on the way are stored too; Claude's figures are filtered by provider and do not see them. The hook does not run it.
+4. **The section is `openai`, with `product: "Codex"`,** and appears only when Codex readings exist.
+5. **Same thresholds.** Codex's pressure is judged with the configured warn and critical percentages, the ones Claude's windows use.
+6. **Every report is kept:** two rows per Codex response, no thinning. A reading's age is the point of the section, and the volume is small.
+7. **Unknown lengths and other limits.** A window of any other length is stored as `unknown` with the length as its scope. A `limit_id` other than `codex` becomes the scope of a separate window. Neither has been seen.
+8. **Plan type, credits and limit-reached flags are not stored.** Nothing reads them yet, and a column added later costs nothing.
+9. **`group_by: "provider"` counts every provider** unless `provider` is given; every other grouping stays Claude only by default.
+10. **Codex events are left out of the missing-captures count.** The count drives a note that recommends `tokenscale backfill captures`, which cannot apply to them.
+
+**Steward's conditions.** The two providers are never merged into one level: a test requires `budget_status` with the `openai` section removed to equal the answer given without Codex. `gpt-6.3-astra` is not offered as a subagent model: `model_rates` lists Anthropic rows only, and the section carries no model name.
+
+**Release gate (smoke on a copy of the production database, 2026-12-20):** migration applied, `quick_check` ok. Claude Code roots pointed at an empty folder and the collector off, so Claude's rows stayed fixed. The scan read the six Codex files again: 202 limit readings, 100 responses skipped as already stored, none new; a second scan added nothing. `usage_summary` since 2026-01-01 was identical with the released 0.1.33 binary and this build: 143,236 events, 36,314.14 USD. `budget_status` gave the same pressure, driver and windows for Claude, with the same set of keys apart from `openai`. The Codex section reported both windows as not current, correctly: the five-hour window had reset since its last reading and the seven-day reading was 1 d 11 h old. `usage_summary` with `provider: "openai"` gave 100 responses and 6.80 USD on `gpt-6.3-astra`; grouped by provider it gave the two rows. `model_rates` listed no GPT model. 402 tests pass; clippy adds no warning.
+
+**Owed after release:** regenerate the eval suite in `plugin/` (`gen_evals.py`), because the server's instructions and two tool descriptions changed, and add a case for the `openai` section.
+

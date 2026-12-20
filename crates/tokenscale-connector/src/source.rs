@@ -59,7 +59,12 @@ pub enum UsageGrouping {
     /// One group per session. Several sessions can share a project
     /// directory, so this is the grain that says which thread spent.
     Session,
+    /// One group per provider (`anthropic`, `openai`).
+    Provider,
 }
+
+/// `UsageQuery::provider` value that lifts the provider filter.
+pub const ALL_PROVIDERS: &str = "all";
 
 /// Which usage to return.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -68,6 +73,11 @@ pub struct UsageQuery {
     pub to: Option<DateTime<Utc>>,
     pub session_id: Option<String>,
     pub project_id: Option<String>,
+    /// Whose usage to count. `None` is the default, Claude only, so
+    /// figures that existed before Codex was ingested do not shift
+    /// (D30). A provider name selects that provider; [`ALL_PROVIDERS`]
+    /// selects every one.
+    pub provider: Option<String>,
 }
 
 /// One cell of list-price usage: a (group, model, subagent, speed)
@@ -236,6 +246,25 @@ pub trait BudgetDataSource {
         scope: Option<&str>,
         since: DateTime<Utc>,
     ) -> SourceResult<Vec<WindowPoint>>;
+
+    /// The most current reading of each of another provider's windows
+    /// (D29, D30). Claude's own come from [`Self::latest_windows`], and
+    /// the two are never merged. A source with no such provider returns
+    /// nothing.
+    async fn provider_windows(&self, _provider: &str) -> SourceResult<Vec<RateLimitReading>> {
+        Ok(Vec::new())
+    }
+
+    /// [`Self::window_history`] for another provider's window.
+    async fn provider_window_history(
+        &self,
+        _provider: &str,
+        _window: &str,
+        _scope: Option<&str>,
+        _since: DateTime<Utc>,
+    ) -> SourceResult<Vec<WindowPoint>> {
+        Ok(Vec::new())
+    }
 
     /// The state of the usage report reader, or `None` when this source
     /// has no such reader.

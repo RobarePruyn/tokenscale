@@ -4,15 +4,24 @@
 //! `(mtime, len)` matches `_ingest_file_state` is skipped after one
 //! `stat`; a changed file is parsed in full and the
 //! `(source, request_id)` unique index drops responses already stored.
+//!
+//! Since v0.1.34 the scan also keeps the limit windows Codex reports
+//! after each response, as `rate_limit_snapshots` rows with provider
+//! `openai` (D29). They are deduplicated by their own unique index.
 
 use std::path::PathBuf;
+use tokenscale_core::rate_limit::{
+    window_for_minutes, PROVIDER_OPENAI, SOURCE_CODEX_SESSION, WINDOW_UNKNOWN,
+};
+use tokenscale_core::RateLimitReading;
 use tokenscale_store::{
-    get_file_state, insert_events, insert_session_lineage, upsert_file_state, Database,
+    get_file_state, insert_events, insert_provider_rate_limit_readings, insert_session_lineage,
+    upsert_file_state, Database,
 };
 use tracing::{debug, info, warn};
 
 use crate::error::Result;
-use crate::parser::{parse_rollout, SOURCE_KIND};
+use crate::parser::{parse_rollout, LimitObservation, SOURCE_KIND};
 use crate::walker::{walk_codex_roots, RolloutFile};
 
 /// Outcome of one [`run_codex_scan`].
@@ -27,18 +36,77 @@ pub struct CodexScanSummary {
     pub records_rejected: usize,
     pub lines_malformed: usize,
     pub cache_write_responses: usize,
+    /// Limit readings that were new, one per window per report.
+    pub limit_readings_inserted: usize,
+    pub limit_readings_rejected: usize,
+}
+
+/// Codex's own limit, as opposed to any other it may come to report.
+const ACCOUNT_LIMIT_ID: &str = "codex";
+
+/// One reported window as a snapshot row. A length with a name becomes
+/// that window; any other is stored as `unknown` with its length as the
+/// scope, so it is kept and never projected (D29). A limit other than
+/// the account's own is a separate window, told apart by its scope.
+fn reading_from_observation(observation: &LimitObservation, host: &str) -> RateLimitReading {
+    let other_limit = observation
+        .limit_id
+        .as_deref()
+        .filter(|limit_id| *limit_id != ACCOUNT_LIMIT_ID);
+    let (limit_window, scope) = if let Some(window) = window_for_minutes(observation.window_minutes) {
+        (window, other_limit.map(str::to_owned))
+    } else {
+        let length = format!("{}-minute window", observation.window_minutes);
+        (
+            WINDOW_UNKNOWN,
+            Some(other_limit.map_or(length.clone(), |limit_id| format!("{limit_id}, {length}"))),
+        )
+    };
+    RateLimitReading {
+        observed_at: observation.observed_at,
+        host: host.to_owned(),
+        session_id: observation
+            .thread_id
+            .clone()
+            .unwrap_or_else(|| "codex".to_owned()),
+        limit_window: limit_window.to_owned(),
+        used_pct: observation.used_pct,
+        resets_at: observation.resets_at,
+        source: SOURCE_CODEX_SESSION.to_owned(),
+        // The report follows a response, so it was current when written.
+        fresh_at: Some(observation.observed_at),
+        scope,
+        is_active: None,
+        severity: None,
+        model: observation.model.clone(),
+        cc_version: None,
+        project_dir: observation.project_dir.clone(),
+        fast_mode: None,
+        effort: None,
+        reported_session_cost_usd: None,
+        session_duration_ms: None,
+        session_api_duration_ms: None,
+        spend_used_usd: None,
+        spend_limit_usd: None,
+        spend_period: None,
+    }
 }
 
 /// Scan every `rollout-*.jsonl` under `roots`. Missing roots are
-/// skipped, so a machine without Codex scans nothing.
-pub async fn run_codex_scan(database: &Database, roots: &[PathBuf]) -> Result<CodexScanSummary> {
+/// skipped, so a machine without Codex scans nothing. `host` names this
+/// machine on the limit readings.
+pub async fn run_codex_scan(
+    database: &Database,
+    roots: &[PathBuf],
+    host: &str,
+) -> Result<CodexScanSummary> {
     let files = walk_codex_roots(roots).await?;
     let mut summary = CodexScanSummary {
         files_seen: files.len(),
         ..CodexScanSummary::default()
     };
     for file in files {
-        scan_one(database, &file, &mut summary).await?;
+        scan_one(database, &file, host, &mut summary).await?;
     }
     if summary.records_rejected > 0 {
         warn!(
@@ -63,6 +131,7 @@ pub async fn run_codex_scan(database: &Database, roots: &[PathBuf]) -> Result<Co
 async fn scan_one(
     database: &Database,
     file: &RolloutFile,
+    host: &str,
     summary: &mut CodexScanSummary,
 ) -> Result<()> {
     let path = file.path.display().to_string();
@@ -91,6 +160,14 @@ async fn scan_one(
             summary.forks_linked += 1;
         }
     }
+    let readings: Vec<RateLimitReading> = parsed
+        .limits
+        .iter()
+        .map(|observation| reading_from_observation(observation, host))
+        .collect();
+    summary.limit_readings_inserted +=
+        insert_provider_rate_limit_readings(database, PROVIDER_OPENAI, &readings).await?;
+    summary.limit_readings_rejected += parsed.limits_rejected;
     upsert_file_state(database, SOURCE_KIND, &path, file.mtime_ns, file.len).await?;
     summary.files_parsed += 1;
     Ok(())
@@ -100,6 +177,34 @@ async fn scan_one(
 mod tests {
     use super::*;
     use crate::parser::tests::fixture;
+    use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn a_window_of_unknown_length_is_kept_as_unknown() {
+        let observation = LimitObservation {
+            observed_at: Utc.with_ymd_and_hms(2026, 12, 14, 14, 9, 19).unwrap(),
+            thread_id: Some("thread-a".to_owned()),
+            window_minutes: 1_440,
+            used_pct: 40.0,
+            resets_at: None,
+            limit_id: Some("codex".to_owned()),
+            model: None,
+            project_dir: None,
+        };
+        let reading = reading_from_observation(&observation, "studio");
+        assert_eq!(reading.limit_window, "unknown");
+        assert_eq!(reading.scope.as_deref(), Some("1440-minute window"));
+
+        let other = LimitObservation {
+            window_minutes: 300,
+            limit_id: Some("codex_other".to_owned()),
+            ..observation
+        };
+        let reading = reading_from_observation(&other, "studio");
+        assert_eq!(reading.limit_window, "five_hour");
+        assert_eq!(reading.scope.as_deref(), Some("codex_other"));
+    }
+
     use std::fs;
     use tempfile::TempDir;
     use tokenscale_store::session_parent;
@@ -137,7 +242,7 @@ mod tests {
         .unwrap();
         let roots = vec![root.path().to_path_buf()];
 
-        let first = run_codex_scan(&database, &roots).await.unwrap();
+        let first = run_codex_scan(&database, &roots, "studio").await.unwrap();
         assert_eq!(first.files_parsed, 2);
         assert_eq!(first.events_inserted, 3);
         assert_eq!(first.events_duplicates, 1);
@@ -147,9 +252,32 @@ mod tests {
             Some("thread-a")
         );
 
-        let second = run_codex_scan(&database, &roots).await.unwrap();
+        let second = run_codex_scan(&database, &roots, "studio").await.unwrap();
         assert_eq!(second.files_unchanged, 2);
         assert_eq!(second.events_inserted, 0);
+        assert_eq!(second.limit_readings_inserted, 0);
+
+        // Four reports, two windows each. They are Codex's, so Claude's
+        // readers see none of them.
+        assert_eq!(first.limit_readings_inserted, 8);
+        assert!(tokenscale_store::latest_rate_limit_readings(&database)
+            .await
+            .unwrap()
+            .is_empty());
+        let latest = tokenscale_store::latest_provider_rate_limit_readings(&database, "openai")
+            .await
+            .unwrap();
+        let windows: Vec<(&str, f64, &str)> = latest
+            .iter()
+            .map(|reading| (reading.limit_window.as_str(), reading.used_pct, reading.source.as_str()))
+            .collect();
+        assert_eq!(
+            windows,
+            vec![("five_hour", 11.0, "codex_session"), ("seven_day", 2.0, "codex_session")]
+        );
+        assert_eq!(latest[0].host, "studio");
+        assert_eq!(latest[0].session_id, "thread-b");
+        assert_eq!(latest[0].fresh_at, Some(latest[0].observed_at));
 
         let (events, input, cached, output, raw): (i64, i64, i64, i64, i64) = sqlx::query_as(
             "SELECT COUNT(*), SUM(input_tokens), SUM(cache_read_tokens), SUM(output_tokens),

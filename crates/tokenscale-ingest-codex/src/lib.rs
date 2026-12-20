@@ -35,6 +35,6 @@ mod scan;
 mod walker;
 
 pub use error::{IngestError, Result};
-pub use parser::{parse_rollout, ParsedRollout, SOURCE_KIND};
+pub use parser::{parse_rollout, LimitObservation, ParsedRollout, SOURCE_KIND};
 pub use scan::{run_codex_scan, CodexScanSummary};
 pub use walker::{walk_codex_roots, RolloutFile};

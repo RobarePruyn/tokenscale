@@ -25,6 +25,8 @@ pub enum UsageGroupBy {
     /// `events.session_id`. Several sessions can share a project
     /// directory, so this is the grain that says which thread spent.
     Session,
+    /// `sources.provider`: whose models the usage ran on.
+    Provider,
 }
 
 /// Which events to include. Every bound is optional; an empty filter is
@@ -91,6 +93,7 @@ pub async fn usage_cost_rows(
         UsageGroupBy::None => "NULL",
         UsageGroupBy::Project => "events.project_id",
         UsageGroupBy::Session => "events.session_id",
+        UsageGroupBy::Provider => "sources.provider",
     };
 
     let mut builder: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT ");
@@ -120,7 +123,7 @@ pub async fn usage_cost_rows(
         ")                                             AS events_fast_premium_unsourced,
             SUM(CASE WHEN events.model LIKE '<%' THEN 1 ELSE 0 END)
                                                            AS events_non_billable,
-            SUM(CASE WHEN events.is_sidechain IS NULL THEN 1 ELSE 0 END)
+            SUM(CASE WHEN events.is_sidechain IS NULL AND events.source <> 'codex' THEN 1 ELSE 0 END)
                                                            AS events_missing_captures,
             MIN(events.occurred_at)                        AS first_event_at,
             MAX(events.occurred_at)                        AS last_event_at
@@ -197,15 +200,36 @@ pub async fn rate_limit_history(
     scope: Option<&str>,
     since: DateTime<Utc>,
 ) -> Result<Vec<WindowHistoryPoint>> {
+    provider_rate_limit_history(
+        database,
+        tokenscale_core::rate_limit::PROVIDER_ANTHROPIC,
+        limit_window,
+        scope,
+        since,
+    )
+    .await
+}
+
+/// [`rate_limit_history`] for one provider's window (D29). Providers
+/// have separate limits, so their histories are never read together.
+pub async fn provider_rate_limit_history(
+    database: &Database,
+    provider: &str,
+    limit_window: &str,
+    scope: Option<&str>,
+    since: DateTime<Utc>,
+) -> Result<Vec<WindowHistoryPoint>> {
     let rows = sqlx::query(
         "SELECT fresh_at, used_pct, resets_at
            FROM rate_limit_snapshots
-          WHERE limit_window = ?
+          WHERE provider = ?
+            AND limit_window = ?
             AND COALESCE(scope, '') = ?
             AND fresh_at IS NOT NULL
             AND fresh_at >= ?
           ORDER BY fresh_at ASC, id ASC",
     )
+    .bind(provider)
     .bind(limit_window)
     .bind(scope.unwrap_or(""))
     .bind(since)

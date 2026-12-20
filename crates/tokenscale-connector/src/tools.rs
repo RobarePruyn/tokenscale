@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Map, Value};
 
-use tokenscale_core::rate_limit::{WINDOW_FIVE_HOUR, WINDOW_SEVEN_DAY};
+use tokenscale_core::rate_limit::{PROVIDER_OPENAI, WINDOW_FIVE_HOUR, WINDOW_SEVEN_DAY};
 use tokenscale_core::RateLimitReading;
 
 use crate::budget::{
@@ -21,7 +21,7 @@ use crate::budget::{
 };
 use crate::source::{
     BudgetDataSource, ModelRate, RefreshScope, ReportReader, SessionResolution, SourceError,
-    UsageCell, UsageGrouping, UsageQuery,
+    UsageCell, UsageGrouping, UsageQuery, ALL_PROVIDERS,
 };
 
 pub const TOOL_BUDGET_STATUS: &str = "budget_status";
@@ -89,7 +89,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": TOOL_BUDGET_STATUS,
             "title": "Subscription budget status",
-            "description": "Current subscription utilization. Every limit Claude Code reports: the five-hour and seven-day windows and any per-model weekly limit, each with percent used, time to reset, when the figure was last known current, burn rate, the projection at reset on both the recent-burn and window-average basis, and the burn rate that would keep it under the critical threshold. Names the limit that binds and returns one pressure level (none, watch, high, critical) with advice on subagent model and effort, plus the operator's policy. A window with no usable reading is still listed, with a status and the reason. Call before starting heavy work (large refactors, many subagents, long research) and when deciding which model a subagent should use. Percentages only, account-wide.",
+            "description": "Current subscription utilization. Every limit Claude Code reports: the five-hour and seven-day windows and any per-model weekly limit, each with percent used, time to reset, when the figure was last known current, burn rate, the projection at reset on both the recent-burn and window-average basis, and the burn rate that would keep it under the critical threshold. Names the limit that binds and returns one pressure level (none, watch, high, critical) with advice on subagent model and effort, plus the operator's policy. A window with no usable reading is still listed, with a status and the reason. When Codex is in use, its own limits are reported in a separate openai section that never changes the pressure level. Call before starting heavy work (large refactors, many subagents, long research) and when deciding which model a subagent should use. Percentages only, account-wide.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "session_id": session_id },
@@ -111,14 +111,15 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": TOOL_USAGE_SUMMARY,
             "title": "Usage over a period",
-            "description": "List-price cost and tokens over a recent period, grouped by model, by project, or by session. group_by=session with hours answers which sessions drove the last few hours of burn: each row carries the session id, its project directory, its models, and its share of the period's cost. Several sessions can share one project directory, so project grouping cannot answer that.",
+            "description": "List-price cost and tokens over a recent period, grouped by model, by project, by session, or by provider. Claude usage only unless provider says otherwise. group_by=session with hours answers which sessions drove the last few hours of burn: each row carries the session id, its project directory, its models, and its share of the period's cost. Several sessions can share one project directory, so project grouping cannot answer that.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "days": { "type": "integer", "minimum": 1, "maximum": MAX_SUMMARY_DAYS, "description": "How many days back from now. Default 7 when hours and since are absent." },
                     "hours": hours,
                     "since": since,
-                    "group_by": { "type": "string", "enum": ["model", "project", "session"], "description": "Default model." },
+                    "group_by": { "type": "string", "enum": ["model", "project", "session", "provider"], "description": "Default model." },
+                    "provider": { "type": "string", "enum": ["anthropic", "openai", "all"], "description": "Whose usage to count: anthropic (Claude, the default), openai (Codex), or all. group_by=provider defaults to all." },
                     "project": { "type": "string", "description": "Only this project (its working directory path, as shown by group_by=project)." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": MAX_SUMMARY_LIMIT, "description": "Rows to return before the rest are rolled into one. Default 10." }
                 },
@@ -612,6 +613,80 @@ fn reader_section(reader: &ReportReader, notes: &mut Vec<String>) -> Value {
     section
 }
 
+/// Another provider's limits as a section of their own (D30). Its
+/// pressure is judged by the same thresholds and reported beside
+/// Claude's, never folded into it: the response's `pressure`,
+/// `pressure_driver`, `stale` flag and advice are built before this is
+/// called and do not read it. `None` when the provider has no readings,
+/// so an account without Codex sees no change.
+async fn provider_section<S: BudgetDataSource>(
+    source: &S,
+    context: &ToolContext,
+    provider: &str,
+) -> Result<Option<Value>, ToolError> {
+    let readings = source.provider_windows(provider).await?;
+    if readings.is_empty() {
+        return Ok(None);
+    }
+    let mut assessments: Vec<WindowAssessment> = Vec::with_capacity(readings.len());
+    for reading in &readings {
+        let history = match reading.fresh_at {
+            Some(fresh_at) => {
+                source
+                    .provider_window_history(
+                        provider,
+                        &reading.limit_window,
+                        reading.scope.as_deref(),
+                        fresh_at - Duration::days(HISTORY_LOOKBACK_DAYS),
+                    )
+                    .await?
+            }
+            None => Vec::new(),
+        };
+        assessments.push(assess_window(reading, &history, context.now, &context.thresholds));
+    }
+    let driver = pressure_driver(&assessments);
+    let pressure = driver.map_or(Pressure::None, |(index, _)| assessments[index].pressure);
+    let driver_is_current =
+        driver.is_some_and(|(index, _)| assessments[index].status == WindowStatus::Ok);
+
+    let mut section = json!({
+        "product": "Codex",
+        "pressure": pressure,
+        "stale": !driver_is_current,
+        "windows": assessments,
+    });
+    if let Some((index, _)) = driver {
+        let assessment = &assessments[index];
+        let mut driver_section = json!({
+            "window": assessment.window,
+            "used_pct": assessment.used_pct,
+            "status": assessment.status,
+        });
+        if let Some(scope) = &assessment.scope {
+            driver_section["scope"] = json!(scope);
+        }
+        if let Some(basis) = assessment.pressure_basis {
+            driver_section["pressure_basis"] = json!(basis);
+        }
+        section["pressure_driver"] = driver_section;
+    }
+    let mut notes = vec![
+        "These are Codex's limits under its ChatGPT sign-in, separate from Claude's. They do not change the pressure level, pressure driver or advice of this answer, and Claude's level says nothing about Codex."
+            .to_owned(),
+        "Read from Codex's own session files, so each figure is as old as the last Codex response. When Codex has been idle the figures are stale, and usage since then is not in them."
+            .to_owned(),
+    ];
+    if !driver_is_current {
+        notes.push(
+            "No Codex figure here is known to be current, so this section's pressure level describes the last reading, not the present."
+                .to_owned(),
+        );
+    }
+    section["notes"] = json!(notes);
+    Ok(Some(section))
+}
+
 #[allow(clippy::too_many_lines)] // One response, assembled top to bottom.
 async fn budget_status<S: BudgetDataSource>(
     source: &S,
@@ -703,6 +778,9 @@ async fn budget_status<S: BudgetDataSource>(
         }
     }
     response.insert("windows".to_owned(), json!(windows));
+    if let Some(section) = provider_section(source, context, PROVIDER_OPENAI).await? {
+        response.insert(PROVIDER_OPENAI.to_owned(), section);
+    }
 
     if assessments.is_empty() {
         notes.push(
@@ -966,6 +1044,7 @@ enum SummaryGrouping {
     Model,
     Project,
     Session,
+    Provider,
 }
 
 #[allow(clippy::too_many_lines)] // One response, assembled top to bottom.
@@ -984,18 +1063,32 @@ async fn usage_summary<S: BudgetDataSource>(
         None | Some("model") => SummaryGrouping::Model,
         Some("project") => SummaryGrouping::Project,
         Some("session") => SummaryGrouping::Session,
+        Some("provider") => SummaryGrouping::Provider,
         Some(other) => {
             return Err(ToolError::InvalidArgument(format!(
-                "group_by must be \"model\", \"project\", or \"session\", not {other:?}"
+                "group_by must be \"model\", \"project\", \"session\", or \"provider\", not {other:?}"
             )))
         }
     };
     let project = optional_string(arguments, "project")?;
+    // Claude only unless asked (D30). Grouping by provider with one
+    // provider would say nothing, so it counts every one by default.
+    let provider = match optional_string(arguments, "provider")?.as_deref() {
+        None if grouping == SummaryGrouping::Provider => Some(ALL_PROVIDERS.to_owned()),
+        None | Some("anthropic") => None,
+        Some(named @ ("openai" | "all")) => Some(named.to_owned()),
+        Some(other) => {
+            return Err(ToolError::InvalidArgument(format!(
+                "provider must be \"anthropic\", \"openai\", or \"all\", not {other:?}"
+            )))
+        }
+    };
 
     let freshness = source.refresh(RefreshScope::Usage).await;
     let query = UsageQuery {
         from: Some(period.from),
         project_id: project.clone(),
+        provider: provider.clone(),
         ..UsageQuery::default()
     };
     let cells = source
@@ -1005,6 +1098,7 @@ async fn usage_summary<S: BudgetDataSource>(
                 SummaryGrouping::Model => UsageGrouping::None,
                 SummaryGrouping::Project => UsageGrouping::Project,
                 SummaryGrouping::Session => UsageGrouping::Session,
+                SummaryGrouping::Provider => UsageGrouping::Provider,
             },
         )
         .await?;
@@ -1020,6 +1114,9 @@ async fn usage_summary<S: BudgetDataSource>(
             }
             SummaryGrouping::Session => {
                 cell.group_key.clone().unwrap_or_else(|| "(no session)".to_owned())
+            }
+            SummaryGrouping::Provider => {
+                cell.group_key.clone().unwrap_or_else(|| "(no provider)".to_owned())
             }
         };
         groups.entry(key).or_default().add(cell);
@@ -1049,6 +1146,7 @@ async fn usage_summary<S: BudgetDataSource>(
         SummaryGrouping::Model => "model",
         SummaryGrouping::Project => "project",
         SummaryGrouping::Session => "session_id",
+        SummaryGrouping::Provider => "provider",
     };
     let mut rows: Vec<Value> = Vec::new();
     let mut rest = Totals::default();
@@ -1069,6 +1167,9 @@ async fn usage_summary<S: BudgetDataSource>(
                 }
             }
             SummaryGrouping::Project => {}
+            SummaryGrouping::Provider => {
+                row["models"] = json!(group.models());
+            }
             SummaryGrouping::Session => {
                 let projects = projects_of.get(key).map(Vec::as_slice).unwrap_or_default();
                 row["project"] = json!(projects.first());
@@ -1115,7 +1216,12 @@ async fn usage_summary<S: BudgetDataSource>(
             SummaryGrouping::Model => "model",
             SummaryGrouping::Project => "project",
             SummaryGrouping::Session => "session",
+            SummaryGrouping::Provider => "provider",
         }),
+    );
+    response.insert(
+        "provider".to_owned(),
+        json!(provider.as_deref().unwrap_or("anthropic")),
     );
     response.insert("total".to_owned(), totals.to_json());
     #[allow(clippy::cast_precision_loss)]
@@ -1135,6 +1241,12 @@ async fn usage_summary<S: BudgetDataSource>(
     let (subagent, fast) = shares(&cells, &totals);
     response.insert("subagent_share".to_owned(), subagent);
     response.insert("metered_fast_share".to_owned(), fast);
+    if provider.is_some() {
+        notes.push(
+            "Codex usage is priced at OpenAI's API list prices. Under a ChatGPT sign-in it draws on the plan's limits and is not billed per token."
+                .to_owned(),
+        );
+    }
     notes.push("Costs are API list price.".to_owned());
     response.insert("notes".to_owned(), json!(notes));
     Ok(Value::Object(response))
@@ -1361,6 +1473,10 @@ pub(crate) mod test_support {
         pub reader: Option<ReportReader>,
         pub projects: Vec<SessionProject>,
         pub latest: Option<LatestRequest>,
+        /// Another provider's readings, as `(provider, reading)`.
+        pub provider_readings: Vec<(String, RateLimitReading)>,
+        /// The provider each usage query asked for, in call order.
+        pub providers_asked: std::cell::RefCell<Vec<Option<String>>>,
     }
 
     /// History key: the window name, with `:scope` when scoped.
@@ -1396,6 +1512,15 @@ pub(crate) mod test_support {
                 .collect())
         }
 
+        async fn provider_windows(&self, provider: &str) -> SourceResult<Vec<RateLimitReading>> {
+            Ok(self
+                .provider_readings
+                .iter()
+                .filter(|(name, _)| name == provider)
+                .map(|(_, reading)| reading.clone())
+                .collect())
+        }
+
         fn report_reader(&self) -> Option<ReportReader> {
             self.reader.clone()
         }
@@ -1413,6 +1538,7 @@ pub(crate) mod test_support {
             query: &UsageQuery,
             grouping: UsageGrouping,
         ) -> SourceResult<Vec<UsageCell>> {
+            self.providers_asked.borrow_mut().push(query.provider.clone());
             Ok(self
                 .cells
                 .iter()
@@ -1565,6 +1691,116 @@ mod tests {
         assert_eq!(result["session"]["session_id"], "abc");
         assert_eq!(result["session"]["resolved_by"], "argument");
         assert!(result["advice"].as_str().unwrap().contains("operator's decision"));
+    }
+
+    fn codex_reading(window: &str, used_pct: f64, minutes_old: i64) -> (String, RateLimitReading) {
+        let mut row = reading(window, used_pct, if window == WINDOW_FIVE_HOUR { 1 } else { 100 });
+        row.source = tokenscale_core::rate_limit::SOURCE_CODEX_SESSION.to_owned();
+        row.observed_at = now() - Duration::minutes(minutes_old);
+        row.fresh_at = Some(row.observed_at);
+        ("openai".to_owned(), row)
+    }
+
+    #[tokio::test]
+    async fn codex_limits_are_a_separate_section_and_never_move_claude_pressure() {
+        let claude = vec![reading(WINDOW_FIVE_HOUR, 5.0, 1), reading(WINDOW_SEVEN_DAY, 10.0, 100)];
+        let without_codex = FakeSource {
+            readings: claude.clone(),
+            now: Some(now()),
+            ..FakeSource::default()
+        };
+        let with_codex = FakeSource {
+            readings: claude,
+            provider_readings: vec![
+                codex_reading(WINDOW_FIVE_HOUR, 97.0, 1),
+                codex_reading(WINDOW_SEVEN_DAY, 40.0, 1),
+            ],
+            now: Some(now()),
+            ..FakeSource::default()
+        };
+        let before = call_tool(&without_codex, &context(), TOOL_BUDGET_STATUS, &json!({}))
+            .await
+            .unwrap();
+        let after = call_tool(&with_codex, &context(), TOOL_BUDGET_STATUS, &json!({}))
+            .await
+            .unwrap();
+
+        // No Codex readings, no section.
+        assert!(before.get("openai").is_none());
+
+        // Codex is critical; nothing of Claude's answer moves.
+        let section = &after["openai"];
+        assert_eq!(section["product"], "Codex");
+        assert_eq!(section["pressure"], "critical");
+        assert_eq!(section["stale"], false);
+        assert_eq!(section["pressure_driver"]["window"], "five_hour");
+        assert_eq!(section["windows"].as_array().unwrap().len(), 2);
+        assert_eq!(section["windows"][0]["source"], "codex_session");
+        assert_eq!(after["pressure"], "none");
+        let mut after_without_section = after.clone();
+        after_without_section.as_object_mut().unwrap().remove("openai");
+        assert_eq!(after_without_section, before);
+
+        // Steward: the section offers no model to route subagents to.
+        let text = section.to_string();
+        assert!(!text.contains("gpt-"), "{text}");
+        assert!(!text.contains("subagent_model"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn idle_codex_readings_are_reported_as_stale() {
+        let source = FakeSource {
+            readings: vec![reading(WINDOW_FIVE_HOUR, 20.0, 4)],
+            provider_readings: vec![codex_reading(WINDOW_SEVEN_DAY, 40.0, 3 * 24 * 60)],
+            now: Some(now()),
+            ..FakeSource::default()
+        };
+        let result = call_tool(&source, &context(), TOOL_BUDGET_STATUS, &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result["stale"], false);
+        assert_eq!(result["openai"]["stale"], true);
+        assert_eq!(result["openai"]["windows"][0]["status"], "stale");
+        assert_eq!(result["openai"]["notes"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn usage_summary_counts_claude_only_unless_a_provider_is_named() {
+        let source = FakeSource {
+            cells: vec![(Some("s1".to_owned()), cell("claude-opus-5-5", "/p", false, false, 2.0))],
+            now: Some(now()),
+            ..FakeSource::default()
+        };
+        let default = call_tool(&source, &context(), TOOL_USAGE_SUMMARY, &json!({})).await.unwrap();
+        let codex = call_tool(&source, &context(), TOOL_USAGE_SUMMARY, &json!({ "provider": "openai" }))
+            .await
+            .unwrap();
+        let by_provider =
+            call_tool(&source, &context(), TOOL_USAGE_SUMMARY, &json!({ "group_by": "provider" }))
+                .await
+                .unwrap();
+        let named_default =
+            call_tool(&source, &context(), TOOL_USAGE_SUMMARY, &json!({ "provider": "anthropic" }))
+                .await
+                .unwrap();
+
+        assert_eq!(default["provider"], "anthropic");
+        assert_eq!(named_default["provider"], "anthropic");
+        assert_eq!(codex["provider"], "openai");
+        assert_eq!(by_provider["provider"], "all");
+        assert_eq!(by_provider["group_by"], "provider");
+        assert_eq!(
+            *source.providers_asked.borrow(),
+            vec![None, Some("openai".to_owned()), Some("all".to_owned()), None]
+        );
+        // The Claude-only answer carries no Codex note.
+        assert!(!default["notes"].to_string().contains("Codex"));
+        assert!(codex["notes"].to_string().contains("Codex"));
+
+        let error = call_tool(&source, &context(), TOOL_USAGE_SUMMARY, &json!({ "provider": "google" }))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ToolError::InvalidArgument(_)));
     }
 
     #[tokio::test]

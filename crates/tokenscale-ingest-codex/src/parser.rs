@@ -5,8 +5,9 @@
 //! directory, git branch, client), the latest `turn_context` (working
 //! directory, model) and the latest `thread_settings_applied` (service
 //! tier, reasoning effort). Each `token_usage_record` then becomes one
-//! [`Event`]. Every other line type is passed over unread beyond its
-//! `type` field.
+//! [`Event`], and each `token_count` message yields the account's limit
+//! windows as Codex reported them after that response (D29). Every
+//! other line type is passed over unread beyond its `type` field.
 //!
 //! Input is untrusted: a line that does not parse, a record without a
 //! response id, or counts that cannot be true (cached plus cache-write
@@ -36,6 +37,29 @@ pub struct ParsedRollout {
     /// before 2026-12-15 reported zero; the first ones deserve a look
     /// (D26a).
     pub cache_write_responses: usize,
+    /// The account's limit windows, one entry per window per report
+    /// (D29). Codex writes a report after every response.
+    pub limits: Vec<LimitObservation>,
+    /// Limit windows refused: no time, no length, or a percentage that
+    /// is not a number from zero up.
+    pub limits_rejected: usize,
+}
+
+/// One limit window as Codex reported it. Codex names its windows
+/// `primary` and `secondary`; only the length is kept, because the
+/// length is what identifies a window (D29).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitObservation {
+    pub observed_at: DateTime<Utc>,
+    pub thread_id: Option<String>,
+    pub window_minutes: i64,
+    pub used_pct: f64,
+    pub resets_at: Option<DateTime<Utc>>,
+    /// Which limit this is, in Codex's word. `codex` is the account's
+    /// own; anything else is a separate limit.
+    pub limit_id: Option<String>,
+    pub model: Option<String>,
+    pub project_dir: Option<String>,
 }
 
 #[derive(Default)]
@@ -131,6 +155,13 @@ pub fn parse_rollout(contents: &str) -> ParsedRollout {
                     context.effort = Some(effort);
                 }
             }
+            Some("event_msg")
+                if payload.get("type").and_then(Value::as_str) == Some("token_count") =>
+            {
+                if let Some(limits) = payload.get("rate_limits").filter(|limits| limits.is_object()) {
+                    limits_from_report(object.get("timestamp"), limits, &context, &mut parsed);
+                }
+            }
             Some("token_usage_record") => {
                 match event_from_record(object.get("timestamp"), payload, &context) {
                     Some(event) => {
@@ -146,6 +177,53 @@ pub fn parse_rollout(contents: &str) -> ParsedRollout {
         }
     }
     parsed
+}
+
+/// The windows of one `rate_limits` report. A window that cannot be
+/// read is counted and skipped; the other still lands.
+fn limits_from_report(
+    timestamp: Option<&Value>,
+    limits: &Value,
+    context: &Context,
+    parsed: &mut ParsedRollout,
+) {
+    let observed_at = timestamp
+        .and_then(Value::as_str)
+        .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+        .map(|time| time.with_timezone(&Utc));
+    let limit_id = text(limits.get("limit_id"));
+    for label in ["primary", "secondary"] {
+        let Some(window) = limits.get(label).filter(|window| window.is_object()) else {
+            continue;
+        };
+        let used_pct = window
+            .get("used_percent")
+            .and_then(Value::as_f64)
+            .filter(|used| used.is_finite() && *used >= 0.0);
+        let window_minutes = window
+            .get("window_minutes")
+            .and_then(Value::as_i64)
+            .filter(|minutes| *minutes > 0);
+        let (Some(observed_at), Some(used_pct), Some(window_minutes)) =
+            (observed_at, used_pct, window_minutes)
+        else {
+            parsed.limits_rejected += 1;
+            continue;
+        };
+        parsed.limits.push(LimitObservation {
+            observed_at,
+            thread_id: context.thread_id.clone(),
+            window_minutes,
+            used_pct,
+            resets_at: window
+                .get("resets_at")
+                .and_then(Value::as_i64)
+                .and_then(|seconds| DateTime::from_timestamp(seconds, 0)),
+            limit_id: limit_id.clone(),
+            model: context.model.clone(),
+            project_dir: context.cwd.clone(),
+        });
+    }
 }
 
 fn event_from_record(timestamp: Option<&Value>, payload: &Value, context: &Context) -> Option<Event> {
@@ -236,7 +314,7 @@ pub(crate) mod tests {
                 input + output,
             ));
             lines.push(format!(
-                r#"{{"timestamp":"{time}","type":"event_msg","payload":{{"type":"token_count","info":{{"last_token_usage":{{"input_tokens":{input}}}}},"rate_limits":{{"primary":{{"used_percent":11.0,"window_minutes":300}}}}}}}}"#
+                r#"{{"timestamp":"{time}","type":"event_msg","payload":{{"type":"token_count","info":{{"last_token_usage":{{"input_tokens":{input}}}}},"rate_limits":{{"limit_id":"codex","limit_name":null,"primary":{{"used_percent":11.0,"window_minutes":300,"resets_at":1797274097}},"secondary":{{"used_percent":2.0,"window_minutes":10080,"resets_at":1797860897}},"credits":{{"has_credits":false,"unlimited":false,"balance":"0"}},"plan_type":"plus","rate_limit_reached_type":null}}}}}}"#
             ));
         }
         lines.join("\n") + "\n"
@@ -278,6 +356,50 @@ pub(crate) mod tests {
         assert_eq!(second.input_tokens, 15_506 - 11_008 - 500);
         assert_eq!(second.cache_write_5m_tokens, 500);
         assert_eq!(second.captures.thinking_tokens, Some(10));
+    }
+
+    #[test]
+    fn each_report_yields_its_windows_by_length() {
+        let parsed = parse_rollout(&fixture(
+            "thread-a",
+            None,
+            &[
+                ("2026-12-14T14:09:19.494Z", "resp-1", [100, 0, 0, 10, 0]),
+                ("2026-12-14T14:09:26.770Z", "resp-2", [100, 0, 0, 10, 0]),
+            ],
+        ));
+        assert_eq!(parsed.limits.len(), 4);
+        assert_eq!(parsed.limits_rejected, 0);
+        let first = &parsed.limits[0];
+        assert_eq!(first.window_minutes, 300);
+        assert!((first.used_pct - 11.0).abs() < f64::EPSILON);
+        assert_eq!(first.observed_at.to_rfc3339(), "2026-12-14T14:09:19.494+00:00");
+        assert_eq!(
+            first.resets_at.map(|time| time.timestamp()),
+            Some(1_797_274_097)
+        );
+        assert_eq!(first.limit_id.as_deref(), Some("codex"));
+        assert_eq!(first.thread_id.as_deref(), Some("thread-a"));
+        assert_eq!(first.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(first.project_dir.as_deref(), Some("/work/repo/sub"));
+        assert_eq!(parsed.limits[1].window_minutes, 10_080);
+        assert!((parsed.limits[1].used_pct - 2.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_read_is_counted_and_the_other_kept() {
+        let contents = fixture(
+            "thread-a",
+            None,
+            &[("2026-12-14T14:09:19.494Z", "resp-1", [100, 0, 0, 10, 0])],
+        )
+        .replace(r#""used_percent":11.0"#, r#""used_percent":-4"#)
+        .replace(r#""resets_at":1797860897"#, r#""resets_at":null"#);
+        let parsed = parse_rollout(&contents);
+        assert_eq!(parsed.limits_rejected, 1);
+        assert_eq!(parsed.limits.len(), 1);
+        assert_eq!(parsed.limits[0].window_minutes, 10_080);
+        assert_eq!(parsed.limits[0].resets_at, None);
     }
 
     #[test]

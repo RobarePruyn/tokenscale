@@ -25,9 +25,12 @@ use tokenscale_ingest_cc::run_scan_multi;
 use tokenscale_ingest_cc::statusline::{
     ingest_statusline_spool, read_session_state, read_session_states, StatuslineSnapshot,
 };
+use tokenscale_core::rate_limit::PROVIDER_OPENAI;
+use tokenscale_ingest_codex::run_codex_scan;
 use tokenscale_store::{
-    latest_rate_limit_readings, most_recent_scan_at, rate_limit_history, session_latest_request,
-    session_project_rows, usage_cost_rows, Database, UsageFilter, UsageGroupBy,
+    latest_provider_rate_limit_readings, latest_rate_limit_readings, most_recent_scan_at,
+    provider_rate_limit_history, rate_limit_history, session_latest_request, session_project_rows,
+    usage_cost_rows, Database, UsageFilter, UsageGroupBy,
 };
 use tokio::sync::Mutex;
 use tracing::warn;
@@ -36,17 +39,27 @@ use crate::budget::WindowPoint;
 use crate::source::{
     BudgetDataSource, Freshness, InferredSession, LatestRequest, ModelRate, RateCard,
     RefreshScope, ReportReader, SessionProject, SessionReport, SourceError, SourceResult,
-    UsageCell, UsageGrouping, UsageQuery,
+    UsageCell, UsageGrouping, UsageQuery, ALL_PROVIDERS,
 };
 
 /// Ingest source kind of Claude Code transcripts in `_ingest_file_state`.
 const CLAUDE_CODE_SOURCE: &str = "claude_code";
 
 /// The provider whose rows the rate card lists, and whose usage every
-/// figure here covers. Claude Code only runs Anthropic models; Codex
-/// usage (provider `openai`, v0.1.33) is kept out of these figures
-/// until it gets its own section (D30).
+/// figure here covers unless a query names another. Claude Code only
+/// runs Anthropic models; Codex usage (provider `openai`) is counted
+/// only when asked for, and its limits are reported in their own
+/// section (D30).
 const PROVIDER: &str = "anthropic";
+
+/// The provider filter a usage query asks for: Claude only by default.
+fn provider_filter(query: &UsageQuery) -> Option<String> {
+    match query.provider.as_deref() {
+        None => Some(PROVIDER.to_owned()),
+        Some(ALL_PROVIDERS) => None,
+        Some(provider) => Some(provider.to_owned()),
+    }
+}
 
 /// A session seen in a project directory longer ago than this is not
 /// offered as the caller's session.
@@ -74,6 +87,12 @@ pub struct LocalSourceSettings {
     /// `collector_floor`, so the figures it returns are current.
     pub collector: Option<CollectorSettings>,
     pub collector_floor: Duration,
+    /// Where Codex writes its session files. Read when a tool asks for
+    /// Codex's limits, so those are as current as the last Codex
+    /// response. Empty when Codex ingest is switched off.
+    pub codex_roots: Vec<PathBuf>,
+    /// This machine's name, recorded on the Codex limit readings.
+    pub host: String,
 }
 
 /// The local database and spool, as a budget data source.
@@ -277,6 +296,41 @@ impl BudgetDataSource for LocalSource {
             .collect())
     }
 
+    async fn provider_windows(&self, provider: &str) -> SourceResult<Vec<RateLimitReading>> {
+        if provider == PROVIDER_OPENAI && !self.settings.codex_roots.is_empty() {
+            // A `stat` per session file when nothing changed. A failure
+            // leaves the readings already stored, which carry their age.
+            if let Err(error) =
+                run_codex_scan(&self.database, &self.settings.codex_roots, &self.settings.host).await
+            {
+                warn!(%error, "budget connector: could not read Codex session files");
+            }
+        }
+        latest_provider_rate_limit_readings(&self.database, provider)
+            .await
+            .map_err(SourceError::from_display)
+    }
+
+    async fn provider_window_history(
+        &self,
+        provider: &str,
+        window: &str,
+        scope: Option<&str>,
+        since: DateTime<Utc>,
+    ) -> SourceResult<Vec<WindowPoint>> {
+        let points = provider_rate_limit_history(&self.database, provider, window, scope, since)
+            .await
+            .map_err(SourceError::from_display)?;
+        Ok(points
+            .into_iter()
+            .map(|point| WindowPoint {
+                observed_at: point.observed_at,
+                used_pct: point.used_pct,
+                resets_at: point.resets_at,
+            })
+            .collect())
+    }
+
     async fn usage(
         &self,
         query: &UsageQuery,
@@ -287,12 +341,13 @@ impl BudgetDataSource for LocalSource {
             to: query.to,
             session_id: query.session_id.clone(),
             project_id: query.project_id.clone(),
-            provider: Some(PROVIDER.to_owned()),
+            provider: provider_filter(query),
         };
         let group_by = match grouping {
             UsageGrouping::None => UsageGroupBy::None,
             UsageGrouping::Project => UsageGroupBy::Project,
             UsageGrouping::Session => UsageGroupBy::Session,
+            UsageGrouping::Provider => UsageGroupBy::Provider,
         };
         let rows = usage_cost_rows(&self.database, &filter, group_by)
             .await
@@ -365,7 +420,7 @@ impl BudgetDataSource for LocalSource {
             to: query.to,
             session_id: query.session_id.clone(),
             project_id: query.project_id.clone(),
-            provider: Some(PROVIDER.to_owned()),
+            provider: provider_filter(query),
         };
         let rows = session_project_rows(&self.database, &filter)
             .await

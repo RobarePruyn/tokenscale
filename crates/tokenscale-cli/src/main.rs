@@ -255,7 +255,7 @@ enum BudgetAction {
         since: Option<String>,
     },
     /// The usage_summary tool: cost over a period by model, project,
-    /// or session.
+    /// session, or provider.
     UsageSummary {
         #[arg(long, conflicts_with_all = ["hours", "since"])]
         days: Option<u64>,
@@ -263,9 +263,12 @@ enum BudgetAction {
         hours: Option<u64>,
         #[arg(long)]
         since: Option<String>,
-        /// model, project, or session.
+        /// model, project, session, or provider.
         #[arg(long)]
         group_by: Option<String>,
+        /// anthropic (the default), openai, or all.
+        #[arg(long)]
+        provider: Option<String>,
         #[arg(long)]
         project: Option<String>,
         #[arg(long)]
@@ -819,6 +822,7 @@ fn spawn_auto_scan_loop(
         return None;
     }
 
+    let host = local_host_label();
     let handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_seconds));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -839,7 +843,7 @@ fn spawn_auto_scan_loop(
             }
             // Codex session files (v0.1.33): independent of the Claude
             // Code scan, so a failure in either does not starve the other.
-            if let Err(error) = run_codex_scan(&database, &codex_roots).await {
+            if let Err(error) = run_codex_scan(&database, &codex_roots, &host).await {
                 warn!(?error, "codex scan failed; will retry on next interval");
             }
             // Status line spool: independent of the transcript scan, so a
@@ -1097,7 +1101,7 @@ async fn command_scan(config_path: &std::path::Path, mode: ScanMode) -> Result<(
         );
     }
 
-    let codex: CodexScanSummary = run_codex_scan(&database, &config.effective_codex_roots()?)
+    let codex: CodexScanSummary = run_codex_scan(&database, &config.effective_codex_roots()?, &local_host_label())
         .await
         .context("running Codex scan")?;
     print_codex_summary(&codex);
@@ -1139,21 +1143,25 @@ fn print_codex_summary(codex: &CodexScanSummary) {
     if codex.files_seen == 0 {
         return;
     }
-    let problems = if codex.records_rejected > 0 || codex.lines_malformed > 0 {
+    let problems = if codex.records_rejected > 0
+        || codex.lines_malformed > 0
+        || codex.limit_readings_rejected > 0
+    {
         format!(
-            "; {} usage record(s) refused, {} unreadable line(s)",
-            codex.records_rejected, codex.lines_malformed
+            "; {} usage record(s) refused, {} limit reading(s) refused, {} unreadable line(s)",
+            codex.records_rejected, codex.limit_readings_rejected, codex.lines_malformed
         )
     } else {
         String::new()
     };
     println!(
-        "Codex: {} session file(s) seen, {} parsed. {} new response(s), {} duplicates skipped, {} fork(s) linked{problems}.",
+        "Codex: {} session file(s) seen, {} parsed. {} new response(s), {} duplicates skipped, {} fork(s) linked, {} new limit reading(s){problems}.",
         codex.files_seen,
         codex.files_parsed,
         codex.events_inserted,
         codex.events_duplicates,
         codex.forks_linked,
+        codex.limit_readings_inserted,
     );
 }
 
@@ -1382,6 +1390,8 @@ async fn open_budget_source(config: &Config) -> Result<LocalSource> {
                 None
             },
             collector_floor: std::time::Duration::from_secs(config.collector.refresh_floor_seconds),
+            codex_roots: config.effective_codex_roots()?,
+            host: local_host_label(),
         },
     ))
 }
@@ -1458,6 +1468,7 @@ async fn command_budget(config_path: &std::path::Path, action: &BudgetAction, co
             hours,
             since,
             group_by,
+            provider,
             project,
             limit,
         } => {
@@ -1465,6 +1476,7 @@ async fn command_budget(config_path: &std::path::Path, action: &BudgetAction, co
             set("hours", hours.map(Value::from));
             set("since", since.clone().map(Value::from));
             set("group_by", group_by.clone().map(Value::from));
+            set("provider", provider.clone().map(Value::from));
             set("project", project.clone().map(Value::from));
             set("limit", limit.map(Value::from));
             TOOL_USAGE_SUMMARY
