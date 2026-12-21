@@ -45,8 +45,11 @@
 
 schema_version = 1
 file_status    = "production"
-file_version   = "1.8"
-file_published = "2026-12-15"
+file_version   = "1.9"
+file_published = "2026-12-21"
+# v1.9 (2026-12-21): Fast mode at 2x for GPT-6.3 Astra and GPT-6 Luna,
+# from 2026-12-21, the day OpenAI's costs API first showed it billed.
+# No base rate changes. See the note above the row.
 # v1.8 (2026-12-15): OpenAI as a second provider (D28 of
 # docs/roadmap-openai-codex-source.md), for Codex usage. Seven models
 # with a dated price at release, and one Fast-mode modifier. No
@@ -929,8 +932,8 @@ launch_date_source        = "API changelog, 2026-09-03. Launch post https://open
 # Fast mode (formerly Priority processing; Codex records the tier as
 # `priority`, and OpenAI bills priority-tagged requests as Fast). Today's
 # pricing page shows Fast at 2x Standard on every rate for every model
-# above, but only GPT-6 Astra has a dated statement of it. Fast events on
-# the other models are priced at Standard and counted as
+# above, but only GPT-6 Astra has a dated published statement of it. Fast
+# events on models with no row are priced at Standard and counted as
 # events_fast_premium_unsourced until a dated source is found.
 [[providers.openai.modifiers]]
 dimension          = "speed"
@@ -945,3 +948,25 @@ source_url         = "https://openai.com/index/gpt-6-astra/"
 source_accessed_at = "2026-12-15"
 valid_from_source  = "GPT-6 Astra launch post (API changelog 2026-09-03): \"Fast mode is available for GPT-6 Astra in the API and delivers up to 2x the speed of Standard processing at 2x the Standard price.\""
 notes              = "20 / 100 per MTok against 10 / 50 standard; cached input 2.00 on today's pricing page."
+
+# GPT-6.3 Astra and GPT-6 Luna. No launch post or changelog entry dates
+# Fast mode for either (searched 2026-12-21). The date here is not when
+# Fast mode began for them: it is the first day it is known to have been
+# billed at 2x, read from OpenAI's own costs API for a usage test run that
+# day. Fast events before it stay priced at Standard and counted as
+# events_fast_premium_unsourced. This is the one row whose valid_from is
+# the day the file was published, and the reason is stated, not assumed:
+# move the date back if a published statement is found.
+[[providers.openai.modifiers]]
+dimension          = "speed"
+value              = "fast"
+models             = ["gpt-6.3-astra", "gpt-6-luna"]
+valid_from         = "2026-12-21"
+input_mult         = 2.0
+output_mult        = 2.0
+cache_read_mult    = 2.0
+cache_write_mult   = 2.0
+source_url         = "https://developers.openai.com/api/docs/pricing"
+source_accessed_at = "2026-12-21"
+valid_from_source  = "OpenAI organization costs API (/v1/organization/costs), read 2026-12-21, for requests made that day with service tier priority, which the API returned as fast and the usage API reports as fast-tier. Line items: \"fast mode | gpt-6.3-astra, input\" 0.000224 USD for 14 tokens and \"fast mode | gpt-6.3-astra, output\" 0.0004 USD for 5 tokens (16 and 80 per MTok); \"fast mode | gpt-6-luna, input\" 0.0000028 USD and \"fast mode | gpt-6-luna, output\" 0.000005 USD for the same counts (0.20 and 1.00 per MTok). Each is exactly 2x the Standard line items of the same day."
+notes              = "Input and output multiples are from the bill. Cached input and cache writes had no Fast tokens that day; their 2x is from the pricing page read 2026-12-21 (GPT-6.3 Astra Fast 0.80 cached and 20.00 30-minute write against 0.40 and 10.00; GPT-6 Luna 0.02 and 0.25 against 0.01 and 0.125). The GPT-6 Luna model page says \"Fast mode is priced at 2x the applicable rates.\""

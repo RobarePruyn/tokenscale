@@ -1086,8 +1086,27 @@ valid_from_source = "launch post, 2026-05-28"
         assert!((astra.output_usd_per_mtok - 40.0).abs() < f64::EPSILON);
         assert!(file.lookup("openai", "gpt-6.3-astra", "2026-12-10").is_none());
         assert!(file.lookup("anthropic", "gpt-6.3-astra", "2026-12-14").is_none());
-        assert_eq!(openai.modifiers.len(), 1);
-        assert_eq!(openai.modifiers[0].model, "gpt-6-astra");
+        // Fast mode: GPT-6 Astra from its launch post, and GPT-6.3 Astra
+        // and GPT-6 Luna from the day the bill first showed 2x.
+        let mut fast: Vec<(&str, &str)> = openai
+            .modifiers
+            .iter()
+            .map(|modifier| (modifier.model.as_str(), modifier.valid_from.as_str()))
+            .collect();
+        fast.sort_unstable();
+        assert_eq!(
+            fast,
+            [
+                ("gpt-6-astra", "2026-09-03"),
+                ("gpt-6-luna", "2026-12-21"),
+                ("gpt-6.3-astra", "2026-12-21"),
+            ]
+        );
+        for modifier in &openai.modifiers {
+            assert_eq!((modifier.dimension.as_str(), modifier.value.as_str()), ("speed", "fast"));
+            assert!((modifier.input_mult - 2.0).abs() < f64::EPSILON);
+            assert!(!modifier.valid_from_source.trim().is_empty());
+        }
         assert!(!file.has_seed_markers());
     }
 }

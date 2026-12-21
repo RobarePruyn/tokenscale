@@ -69,7 +69,7 @@ Codex usage is priced from `[providers.openai]` in `pricing.toml`, at OpenAI's A
 | GPT-6 Astra | 2026-09-03 | 10.00 | 1.00 | 50.00 |
 
 - **Cache writes**: 1.25x input for the default 30-minute lifetime (held in the `cache_write_5m_multiplier` column) and 2.5x for 12 hours (in `cache_write_1h_multiplier`, unused while Codex reports no lifetime). OpenAI's Enterprise rate card says "Codex does not charge for cache writes"; they are priced at list here anyway, so the figure stays an API counterfactual. Every Codex response seen so far reports zero cache writes.
-- **Fast mode** (Codex records it as `priority`): 2x every rate on today's pricing page, for every model above. Only GPT-6 Astra has a dated statement of it (launch post, 2026-09-03), so only it has a modifier row; Fast requests on the others are priced at Standard and counted as `events_fast_premium_unsourced`.
+- **Fast mode** (Codex records it as `priority`; the API returns the tier as `fast` and the usage API reports `fast-tier`): 2x every rate on today's pricing page, for every model above. GPT-6 Astra has a dated published statement of it (launch post, 2026-09-03) and a modifier row from that date. GPT-6.3 Astra and GPT-6 Luna have no published date; their row starts on 2026-12-21, the first day OpenAI's costs API is known to have billed them at 2x (see the corrections log). Fast requests on the other models, and on these two before that day, are priced at Standard and counted as `events_fast_premium_unsourced`.
 - **Long context** (over 272,000 input tokens: 2x input, 1.5x output) is not applied. The Enterprise rate card says it "Does not apply to Codex when you sign in with ChatGPT".
 - **Unpriced**: GPT-6.1 Terra and GPT-5.6 Luna, for want of a release-day price. Their events count as missing pricing.
 - **Not checked nightly.** The drift detector reads Anthropic's page only. The OpenAI rows were checked by hand on 2026-12-15; extending the detector is phase 4 of the roadmap.
@@ -105,6 +105,18 @@ UTC. All `date(occurred_at)` extraction in the SQL aggregation uses UTC YYYY-MM-
 ## Corrections log
 
 This section dates every correction applied to the cost factor file (`pricing.toml`). It is the cost-side analog to `docs/research-log.md`. Append-only; never rewrite or delete an entry.
+
+### 2026-12-21: Fast mode for GPT-6.3 Astra and GPT-6 Luna, from the bill
+
+**What changed**: `pricing.toml` 1.8 to 1.9. One modifier entry (two rows): Fast mode at 2x on every rate for GPT-6.3 Astra and GPT-6 Luna, valid from 2026-12-21. No base rate changed. Signed off by the maintainer 2026-12-21.
+
+**Source**: a usage test on 2026-12-21 (20 API requests, 10 per model, two of them asking for service tier `priority`) compared with OpenAI's organization usage and costs APIs the same day. Token counts agreed exactly (per model: 11,390 input of which 8,412 cached and 2,868 cache writes, and 91 and 376 output). The Standard line items implied exactly the base rates in this file. The Fast line items were exactly double on input and output: 16 and 80 USD per MTok for GPT-6.3 Astra, 0.20 and 1.00 for GPT-6 Luna. No Fast request that day carried cached or cache-write tokens; the 2x on those rates is from the pricing page read the same day.
+
+**Why this date**: a search of the launch posts, the API changelog, the pricing page and the Fast mode guide on 2026-12-21 found no dated statement that Fast mode is available for either model. The bill is dated, first-party evidence of the rate on one day, so the row starts that day. It is a lower bound: Fast mode very likely applied earlier, and the date should move back if a published statement is found. This is the only row in the file whose `valid_from` equals the file's publication date, the pattern the v0.1.11 rule guards against; here the date is an observation, recorded as one in the row.
+
+**Impact**: none today. No Codex event on the maintainer's database is in Fast mode (135 responses, all Standard). From this version a Fast Codex request on either model on or after 2026-12-21 is priced at 2x instead of being counted as unsourced.
+
+**Also learned, no file change**: OpenAI's input count includes cached and cache-write tokens, as the Codex ingest assumes. The usage API does not break out reasoning tokens. Requests refused with HTTP 429 for lack of credit appear in neither the usage nor the costs API.
 
 ### 2026-12-15: v0.1.33, OpenAI prices for Codex
 

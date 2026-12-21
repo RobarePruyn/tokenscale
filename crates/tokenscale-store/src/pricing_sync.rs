@@ -495,15 +495,16 @@ egrid_subregion_full_name = "SERC Virginia/Carolina"
         let file = PricingFile::embedded_default().unwrap();
         let summary = sync_pricing(&database, &file).await.unwrap();
         assert_eq!(summary.modifier_rows, file.modifier_row_count());
-        // 22 Anthropic rows (v1.7) plus the GPT-6 Astra fast row (v1.8).
-        assert_eq!(summary.modifier_rows, 23);
+        // 22 Anthropic rows (v1.7), the GPT-6 Astra fast row (v1.8), and
+        // the GPT-6.3 Astra and GPT-6 Luna fast rows (v1.9).
+        assert_eq!(summary.modifier_rows, 25);
         // Idempotent: a second sync replaces rather than duplicates.
         sync_pricing(&database, &file).await.unwrap();
         let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM pricing_modifiers")
             .fetch_one(database.pool())
             .await
             .unwrap();
-        assert_eq!(count.0, 23);
+        assert_eq!(count.0, 25);
         let fast: (f64, String) = sqlx::query_as(
             "SELECT output_mult, valid_from FROM pricing_modifiers
               WHERE model = 'claude-opus-4-8' AND dimension = 'speed'",
