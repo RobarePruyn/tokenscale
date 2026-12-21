@@ -1,0 +1,25 @@
+-- v0.1.35: a file counts as read only when the current reader read it
+-- (docs/roadmap-openai-codex-source.md, decision D33).
+--
+-- FORWARD-ONLY. This migration adds one nullable column to
+-- `_ingest_file_state`. It changes no existing value and there is no
+-- down migration. A binary older than v0.1.35 refuses to open a
+-- database that carries it (exit code 3, see `_tokenscale_meta`).
+--
+-- Cost of applying it: the ALTER TABLE rewrites no rows. Every existing
+-- row keeps a NULL stamp, so the first scan afterwards reads each
+-- session file and spool file once more. Events already stored are
+-- skipped as duplicates. On a large database that scan takes minutes.
+
+-- `<reader version>:<mtime_ns>:<len>`, written by the reader that
+-- marked the file. A reader skips a file only when the stored stamp
+-- equals the one it would write. A binary that predates this column
+-- cannot produce one: a row it inserts has NULL here, and a row it
+-- updates keeps a stamp that no longer matches the `mtime_ns` and `len`
+-- beside it. Either way the next current scan reads the file again.
+--
+-- Why it exists: on 2026-12-21 a v0.1.33 `serve` that was still running
+-- after the v0.1.34 migration read the Codex session files without
+-- their limit readings and marked them read, and v0.1.34 then trusted
+-- the mark.
+ALTER TABLE _ingest_file_state ADD COLUMN reader_stamp TEXT;

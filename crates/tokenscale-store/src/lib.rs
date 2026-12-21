@@ -54,7 +54,7 @@ pub use captures_backfill::{
     fetch_captures_backfill_batch, fetch_usage_backfill_batch, max_event_id,
     usage_backfill_cursor, UsageBackfillApplied, UsageBackfillUpdate,
 };
-pub use database::Database;
+pub use database::{Database, MigrationPolicy, OpenReport};
 pub use error::{Result, StoreError};
 pub use events::{count_events, insert_events, list_source_kinds, InsertSummary};
 pub use factors_lookup::{lookup_environmental_factors, lookup_grid_factors};
@@ -65,7 +65,7 @@ pub use lineage::{insert_session_lineage, session_parent};
 pub use impact_query::{aggregate_impact_by_bucket, ImpactByBucketRow, ImpactQueryFactors};
 pub use files::{
     clear_file_state_for_source, delete_events_for_source, get_file_state, most_recent_scan_at,
-    upsert_file_state, FileState,
+    reader_stamp, upsert_file_state, FileState,
 };
 pub use queries::{
     daily_usage, daily_usage_breakdown, health_summary, list_models_in_window,
@@ -200,8 +200,8 @@ mod tests {
             std::process::id(),
             Utc::now().timestamp_nanos_opt().unwrap_or_default()
         ));
-        let first = Database::open(&path).await?;
-        let second = Database::open(&path).await?;
+        let first = Database::open(&path, MigrationPolicy::RequireCurrent).await?;
+        let second = Database::open(&path, MigrationPolicy::RequireCurrent).await?;
 
         let writer = |database: Database, name: &'static str| async move {
             for batch in 0..BATCHES {
@@ -290,6 +290,56 @@ mod tests {
         Ok(())
     }
 
+    /// D33. What an older tokenscale writes to `_ingest_file_state`,
+    /// statement for statement: it knows nothing of `reader_stamp`.
+    async fn mark_read_as_v0_1_34(database: &Database, path: &str, mtime_ns: i64, len: i64) {
+        sqlx::query(
+            "INSERT INTO _ingest_file_state (source, file_path, mtime_ns, len, last_scanned_at)
+             VALUES ('codex', ?, ?, ?, '2026-12-21T17:14:11Z')
+             ON CONFLICT (source, file_path) DO UPDATE SET
+                mtime_ns        = excluded.mtime_ns,
+                len             = excluded.len,
+                last_scanned_at = excluded.last_scanned_at",
+        )
+        .bind(path)
+        .bind(mtime_ns)
+        .bind(len)
+        .execute(database.pool())
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_marked_by_an_older_binary_is_not_current() -> Result<()> {
+        let database = Database::open_in_memory_for_tests().await?;
+        let path = "/codex/rollout-a.jsonl";
+        let state = |database: Database| async move {
+            get_file_state(&database, "codex", path).await.unwrap().unwrap()
+        };
+
+        // The 2026-12-21 race: the row is gone and an old binary marks
+        // the file read. Same mtime and length, no stamp.
+        mark_read_as_v0_1_34(&database, path, 100, 10).await;
+        assert!(!state(database.clone()).await.is_current(2, 100, 10));
+
+        // The current reader reads it and stamps it.
+        upsert_file_state(&database, "codex", path, 100, 10, 2).await?;
+        let current = state(database.clone()).await;
+        assert!(current.is_current(2, 100, 10));
+        assert_eq!(current.reader_stamp.as_deref(), Some(reader_stamp(2, 100, 10).as_str()));
+        // A later reader version, or a changed file, is not satisfied.
+        assert!(!current.is_current(3, 100, 10));
+        assert!(!current.is_current(2, 200, 25));
+
+        // The file grows and the old binary gets to it first. The row
+        // now matches the file, but the stamp is the one left behind.
+        mark_read_as_v0_1_34(&database, path, 200, 25).await;
+        let after_old = state(database.clone()).await;
+        assert_eq!((after_old.mtime_ns, after_old.len), (200, 25));
+        assert!(!after_old.is_current(2, 200, 25));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn file_state_roundtrip() -> Result<()> {
         let database = Database::open_in_memory_for_tests().await?;
@@ -298,7 +348,7 @@ mod tests {
             .await?
             .is_none());
 
-        upsert_file_state(&database, "claude_code", path, 12_345, 1_024).await?;
+        upsert_file_state(&database, "claude_code", path, 12_345, 1_024, 1).await?;
         let state = get_file_state(&database, "claude_code", path)
             .await?
             .unwrap();
@@ -306,7 +356,7 @@ mod tests {
         assert_eq!(state.len, 1_024);
         assert_eq!(state.source, "claude_code");
 
-        upsert_file_state(&database, "claude_code", path, 99_999, 2_048).await?;
+        upsert_file_state(&database, "claude_code", path, 99_999, 2_048, 1).await?;
         let state = get_file_state(&database, "claude_code", path)
             .await?
             .unwrap();
@@ -318,8 +368,8 @@ mod tests {
     #[tokio::test]
     async fn clear_file_state_resets_only_target_source() -> Result<()> {
         let database = Database::open_in_memory_for_tests().await?;
-        upsert_file_state(&database, "claude_code", "/a", 1, 10).await?;
-        upsert_file_state(&database, "admin_api", "/b", 2, 20).await?;
+        upsert_file_state(&database, "claude_code", "/a", 1, 10, 1).await?;
+        upsert_file_state(&database, "admin_api", "/b", 2, 20, 1).await?;
 
         let removed = clear_file_state_for_source(&database, "claude_code").await?;
         assert_eq!(removed, 1);

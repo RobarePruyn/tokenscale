@@ -1,6 +1,6 @@
 # OpenAI as a second provider: Codex usage, prices and limits
 
-**Status:** D24 to D31 and D-R18 signed off by the maintainer 2026-12-15, as recommended. D32 (OpenAI API usage) was added the same day at the maintainer's request and approved. Phase 1 released as v0.1.33 on 2026-12-19 (section 7). Phase 2 built as v0.1.34 on 2026-12-20, not committed (section 8).
+**Status:** D24 to D31 and D-R18 signed off by the maintainer 2026-12-15, as recommended. D32 (OpenAI API usage) was added the same day at the maintainer's request and approved. Phase 1 released as v0.1.33 on 2026-12-19 (section 7). Phase 2 released as v0.1.34 on 2026-12-20 (section 8). D33 to D35 (section 9) were proposed on 2026-12-21 after an upgrade went wrong on the Studio, signed off by the maintainer the same day, and built as v0.1.35.
 
 **Origin:** the maintainer asked on 2026-12-15 to integrate OpenAI (ChatGPT and Codex). Steward (the Mediacast coordination session) supplied scoping notes written 2026-12-14 and its requirements on 2026-12-15. Points taken from those notes are marked "Steward"; the others were checked here against the code, the files on disk or OpenAI's pages.
 
@@ -239,4 +239,79 @@ Built 2026-12-20. Migration `20261220000001_codex_limits` (forward-only), limit 
 **Release gate (smoke on a copy of the production database, 2026-12-20):** migration applied, `quick_check` ok. Claude Code roots pointed at an empty folder and the collector off, so Claude's rows stayed fixed. The scan read the six Codex files again: 202 limit readings, 100 responses skipped as already stored, none new; a second scan added nothing. `usage_summary` since 2026-01-01 was identical with the released 0.1.33 binary and this build: 143,236 events, 36,314.14 USD. `budget_status` gave the same pressure, driver and windows for Claude, with the same set of keys apart from `openai`. The Codex section reported both windows as not current, correctly: the five-hour window had reset since its last reading and the seven-day reading was 1 d 11 h old. `usage_summary` with `provider: "openai"` gave 100 responses and 6.80 USD on `gpt-6.3-astra`; grouped by provider it gave the two rows. `model_rates` listed no GPT model. 402 tests pass; clippy adds no warning.
 
 **Owed after release:** regenerate the eval suite in `plugin/` (`gen_evals.py`), because the server's instructions and two tool descriptions changed, and add a case for the `openai` section.
+
+## 9. Upgrading while an older process is running (D33 to D35)
+
+**Status:** proposed 2026-12-21 and signed off by the maintainer the same day: D33 approved; D34 with `serve` restarting itself on the new version "unless you see a good argument otherwise"; D35 approved; and the v0.1.34 CHANGELOG entry to carry the note on affected installs. Built as v0.1.35; what the build does differently from the text below is listed under "As built" at the end of this section.
+
+### What happened on the Studio, 2026-12-21
+
+All times UTC, from `_sqlx_migrations`, `_tokenscale_meta`, `_ingest_file_state` and the process list.
+
+| Time | Event |
+|---|---|
+| 2026-12-19 19:00 | `tokenscale serve` 0.1.33 starts under launchd and keeps running |
+| 17:08 | Homebrew installs 0.1.34. Nobody asked this session to; the service is not restarted |
+| 17:13:38 | A new Claude Code session starts `tokenscale mcp`. It is 0.1.34, opens the database and applies migration `20261220000001`, which clears the Codex rows of `_ingest_file_state` |
+| 17:14:11 | The 0.1.33 `serve`, still running, scans. It finds the Codex files unread, reads them without their limit readings, and marks them read |
+| 18:41 | Found during the planned upgrade: schema at v0.1.34, no `openai` row in `rate_limit_snapshots`, seven Codex files marked read |
+
+Repair, by hand: the service was restarted, the seven Codex rows of `_ingest_file_state` were deleted, and a scan brought in 216 limit readings. No event was lost or duplicated, and `quick_check` passed.
+
+Three separate faults are in that timeline.
+
+1. **A marker any binary can write.** `_ingest_file_state` records that a file was read, not what was read from it. `upsert_file_state` is an `ON CONFLICT DO UPDATE` on `mtime_ns`, `len` and `last_scanned_at`, so an older binary that reads a file leaves a row a newer one accepts.
+2. **An old process keeps writing to a newer schema.** The refusal to open a newer database (exit code 3, v0.1.22) is checked once, when the process opens the file. `serve` had opened it two days earlier. About twenty `tokenscale mcp` processes from before the upgrade were in the same position.
+3. **Any command migrates.** Every command opens the database through `Database::open`, which applies pending migrations: `mcp`, `hook` and `statusline` included. The CHANGELOG says "back up first if you may need to go back", but here the migration was applied by a session start, five minutes after a package upgrade, with no backup taken. The backup made at 18:41 already carried the new schema.
+
+### D33. A file is read only when this build's reader has read it
+
+**Recommendation:** add one column, `reader_stamp TEXT`, to `_ingest_file_state`. A reader writes `<reader version>:<mtime_ns>:<len>` when it marks a file, and skips a file only when the stored stamp equals the one it would write. Each ingester carries its own reader version, a small integer raised whenever it starts storing something more from the same files (the Codex reader would have gone from 1 to 2 in v0.1.34).
+
+- An older binary cannot produce a matching stamp. If it inserts a row, the stamp is NULL. If it updates one, it changes `mtime_ns` and `len` and leaves the stamp behind, so the stamp no longer matches the file. Either way the next current scan reads the file again.
+- A version number alone would not be enough: an older binary updating an existing row would leave the newer number in place.
+- Raising a reader version replaces "clear the file state in a migration", which is what failed here.
+- Cost: the first scan after upgrading reads every file once, as the `len` column did in May 2026. On the Studio that is the full Claude Code re-read, some minutes. Events already stored are skipped as duplicates.
+- Limit: this repairs what a re-read can repair, which is side tables such as limit readings and tool data. An event an older binary inserted keeps the columns it wrote, because inserts ignore duplicates; filling those in is what `scan --rescan` does. D34 is what stops the older binary writing in the first place.
+
+**Migration:** forward-only and additive, one nullable column. To be stated in the migration header and the CHANGELOG as well.
+
+### D34. A running process stops writing when the schema passes it
+
+**Recommendation:** before each batch of writes (every scan tick in `serve`, every refresh in `mcp` and `hook`, every spool ingest), read `_tokenscale_meta.last_migrated_by_version`. If it is newer than the running binary:
+
+- `serve` logs one line and exits with code 3. Under the Homebrew service it is not restarted (the plist restarts on a crash, not on a clean exit code), so the docs must say to restart it; or it exits non-zero in a way launchd restarts, which then starts the new binary. Which of the two is a choice for the maintainer.
+- `mcp` and `hook` stop ingesting and answer from what is stored, with a note that tokenscale was upgraded and the session should be restarted.
+
+This cannot reach binaries already released: 0.1.33 and 0.1.34 will keep writing to a schema newer than themselves. It protects every upgrade after the release that carries it.
+
+### D35. Who may migrate, and the backup
+
+**The question:** should a hook or an MCP server starting up be allowed to change the schema?
+
+**Recommendation:** only `serve`, `scan` and a new `tokenscale migrate` apply migrations. `mcp`, `hook` and `statusline`, on finding a pending migration, do not apply it: the hook stays silent, the status line still spools, and the MCP tools answer with an error that names the command to run. Before a migrating command applies anything, it writes a copy of the database to `backups/tokenscale-pre-<version>-<date>.db` and keeps the two newest, unless `[storage] backup_before_migrate = false`.
+
+- With this, "back up first" stops being advice nobody can follow when Homebrew upgrades unattended.
+- Cost: the copy is the size of the database (2.6 GB on the Studio, about ten seconds) and it happens once per schema release.
+- The alternative, leaving every command able to migrate and adding only the automatic backup, keeps sessions working without a manual step but puts a multi-gigabyte copy inside an MCP server's startup, where Claude Code may time it out.
+
+### Order
+
+D34 and D35 are code only. D33 touches the schema. All three could ship together as v0.1.35; D33 alone would have prevented the missing limit readings, and D35 alone would have left a pre-migration backup.
+
+**Affected installs today:** any machine that had `serve` 0.1.33 running when 0.1.34 was installed has no Codex limit readings until `tokenscale scan --rescan` is run. The CHANGELOG entry for v0.1.34 says so since 2026-12-21.
+
+### As built (v0.1.35)
+
+The three decisions are built as signed off. Where the build departs from the wording above, and what was measured:
+
+1. **D33.** Migration `20261221000001_reader_stamp.sql`, forward-only, one nullable column. Reader versions: Claude Code 1, status line spool 1, Codex 2. The test `a_file_marked_by_an_older_binary_is_not_current` writes to the table with v0.1.34's own statement.
+2. **D34 compares migrations, not version strings.** The check is "does `_sqlx_migrations` hold a version this binary does not ship", the same condition the startup refusal rests on. `last_migrated_by_version` is only read to name the newer version in the message. A release that changes no schema therefore stops nobody.
+3. **D34, how `serve` restarts.** The Homebrew plist restarts a job only when it died of a crash signal, and with `ThrottleInterval` 300 only up to five minutes later; getting launchd to restart it would have meant aborting on purpose, which leaves a crash report each time. Instead `serve` replaces itself (`exec`) with the program it was started as. Under the service that is the `opt` link, which names the upgraded binary. It needs nothing from the service manager, so it behaves the same under systemd and in a terminal. It cannot loop: a replacement that is no newer refuses the database at startup with exit code 3, and that path does not restart. Where the replacement cannot be started, and on non-Unix builds, the process exits with code 3. The check runs at each scan tick, so a server with `scan_interval_seconds = 0` is not watched; it also writes nothing.
+4. **D34 and D35 do not concern the hook or the status line.** The text above lists them among the commands that open the database. They do not: both write spool files only, by design. Nothing changes for them.
+5. **D35, who migrates.** `serve`, `scan`, `migrate`, and also `init`, whose documented job is to create or update the database. `mcp`, every `budget` command, `backfill captures` and `audit pricing-launch-dates` refuse with a message naming `tokenscale migrate`. A database that does not exist yet is created by any of them. The MCP server starts regardless and retries the open on each tool call, so a session started between the package upgrade and the migration does not need restarting.
+6. **D35, the backup's name.** `backups/auto-pre-<version>-<UTC time>.db`, not `tokenscale-pre-<version>-<date>.db` as proposed: backups made by hand already use the proposed pattern, and pruning to two would have deleted them. Only `auto-pre-*` files are pruned. The copy is `VACUUM INTO` under a `.partial` name, renamed when complete. A failed copy stops the migration.
+7. **Measured on a copy of the Studio database, 2026-12-21:** backup 6.7 seconds and 2.51 GB for a 2.56 GB database; the one-time re-read 21 seconds for 3,622 transcripts and 7 Codex files (183,070 duplicates skipped, none inserted twice). Replaying the 2026-12-21 fault on the copy, the next scan restored all 216 Codex limit readings.
+
+**What v0.1.35 does not fix:** v0.1.34 and earlier have none of this. During the upgrade to v0.1.35 itself, an older `serve` or MCP server still running keeps writing as before; D33 makes its file marks harmless, and nothing else it writes is known to be wrong. From v0.1.35 on, the sequence is: the package is upgraded, nothing migrates until the service is restarted or `tokenscale migrate` is run, and until then new sessions are told so.
 

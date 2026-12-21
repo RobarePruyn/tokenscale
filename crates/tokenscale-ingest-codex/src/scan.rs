@@ -41,6 +41,11 @@ pub struct CodexScanSummary {
     pub limit_readings_rejected: usize,
 }
 
+/// Version of this reader for `_ingest_file_state` (D33). 1 read usage
+/// only (v0.1.33); 2 also reads the limit windows (v0.1.34). Raise it
+/// when the scan starts storing something more from a session file.
+const READER_VERSION: u32 = 2;
+
 /// Codex's own limit, as opposed to any other it may come to report.
 const ACCOUNT_LIMIT_ID: &str = "codex";
 
@@ -100,6 +105,9 @@ pub async fn run_codex_scan(
     roots: &[PathBuf],
     host: &str,
 ) -> Result<CodexScanSummary> {
+    // D34: a newer tokenscale may have migrated the database since this
+    // process opened it. Write nothing shaped for the older schema.
+    database.ensure_schema_known().await?;
     let files = walk_codex_roots(roots).await?;
     let mut summary = CodexScanSummary {
         files_seen: files.len(),
@@ -136,7 +144,7 @@ async fn scan_one(
 ) -> Result<()> {
     let path = file.path.display().to_string();
     if let Some(state) = get_file_state(database, SOURCE_KIND, &path).await? {
-        if state.mtime_ns == file.mtime_ns && state.len == file.len {
+        if state.is_current(READER_VERSION, file.mtime_ns, file.len) {
             summary.files_unchanged += 1;
             return Ok(());
         }
@@ -168,7 +176,7 @@ async fn scan_one(
     summary.limit_readings_inserted +=
         insert_provider_rate_limit_readings(database, PROVIDER_OPENAI, &readings).await?;
     summary.limit_readings_rejected += parsed.limits_rejected;
-    upsert_file_state(database, SOURCE_KIND, &path, file.mtime_ns, file.len).await?;
+    upsert_file_state(database, SOURCE_KIND, &path, file.mtime_ns, file.len, READER_VERSION).await?;
     summary.files_parsed += 1;
     Ok(())
 }
@@ -208,6 +216,77 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
     use tokenscale_store::session_parent;
+
+    /// D33 and D34 together, as on the Studio on 2026-12-21: an older
+    /// tokenscale marks a Codex file read without its limit readings.
+    /// The current reader does not accept the mark. And once a newer
+    /// tokenscale has migrated the database, this reader writes nothing.
+    #[tokio::test]
+    async fn an_older_mark_is_reread_and_a_newer_schema_stops_the_scan() {
+        let database = Database::open_in_memory_for_tests().await.unwrap();
+        let root = TempDir::new().unwrap();
+        let day = root.path().join("2026/12/14");
+        fs::create_dir_all(&day).unwrap();
+        let file = day.join("rollout-a.jsonl");
+        fs::write(
+            &file,
+            fixture("thread-a", None, &[("2026-12-14T14:09:19.494Z", "resp-1", [13_658, 11_008, 0, 128, 0])]),
+        )
+        .unwrap();
+        let roots = [root.path().to_path_buf()];
+
+        // What v0.1.34 and earlier write: the file's state, no stamp.
+        let walked = walk_codex_roots(&roots).await.unwrap();
+        sqlx::query(
+            "INSERT INTO _ingest_file_state (source, file_path, mtime_ns, len, last_scanned_at)
+             VALUES ('codex', ?, ?, ?, '2026-12-21T17:14:11Z')",
+        )
+        .bind(walked[0].path.to_string_lossy().into_owned())
+        .bind(walked[0].mtime_ns)
+        .bind(walked[0].len)
+        .execute(database.pool())
+        .await
+        .unwrap();
+
+        let first = run_codex_scan(&database, &roots, "studio").await.unwrap();
+        assert_eq!((first.files_parsed, first.events_inserted), (1, 1), "the older mark is not trusted");
+        let second = run_codex_scan(&database, &roots, "studio").await.unwrap();
+        assert_eq!((second.files_parsed, second.files_unchanged), (0, 1), "its own mark is");
+
+        // A newer tokenscale migrates the database; the file then grows.
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, installed_on, success, checksum, execution_time)
+             VALUES (99991231000001, 'from the future', CURRENT_TIMESTAMP, 1, X'00', 0)",
+        )
+        .execute(database.pool())
+        .await
+        .unwrap();
+        fs::write(
+            &file,
+            fixture(
+                "thread-a",
+                None,
+                &[
+                    ("2026-12-14T14:09:19.494Z", "resp-1", [13_658, 11_008, 0, 128, 0]),
+                    ("2026-12-14T14:09:26.770Z", "resp-2", [15_506, 11_008, 0, 96, 0]),
+                ],
+            ),
+        )
+        .unwrap();
+        let refused = run_codex_scan(&database, &roots, "studio").await;
+        assert!(
+            matches!(
+                refused,
+                Err(crate::IngestError::Store(tokenscale_store::StoreError::SchemaNewerThanBinary { .. }))
+            ),
+            "{refused:?}"
+        );
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE source = 'codex'")
+            .fetch_one(database.pool())
+            .await
+            .unwrap();
+        assert_eq!(events, 1, "nothing written under a schema this build does not know");
+    }
 
     #[tokio::test]
     async fn scans_forks_once_and_rescans_add_nothing() {

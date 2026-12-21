@@ -48,21 +48,23 @@ Migrations are forward-only (`migrations/`, applied by sqlx on every open). A da
 - Every open path records the migrating version in `_tokenscale_meta` (`last_migrated_by_version`) after a successful migration run.
 - When sqlx reports an unknown applied migration, tokenscale prints which version migrated the database and which migration is unknown, says that nothing was changed, names the fix (`brew upgrade tokenscale-cli`), and exits with code **3**.
 - Exit code 3 is reserved for this condition. Service managers configured to restart only on crashes leave it alone.
+- Since v0.1.35 the condition is also checked while a process runs, before every batch of writes, because a server that opened the file days ago never meets the startup check (the 2026-12-21 incident; `docs/roadmap-openai-codex-source.md` section 9). A running `serve` that finds the schema has passed it stops writing and replaces itself with the program it was started as. Under the Homebrew service that is the upgraded binary, so the server comes back on the new version; if the program is no newer, it is refused at startup with exit code 3 and stays down. A running `tokenscale mcp` stops reading new data and says so in its answers.
 
 Databases last migrated before v0.1.22 have no recorded version; the message then says "a newer version (not recorded)" and still names the unknown migration.
 
 ## Upgrading a machine that has a live database
 
-1. Back up first. The database is a single file; copy it with the `-wal` sidecar if that file is non-empty:
-   ```
-   D="$HOME/Library/Application Support/tokenscale"
-   mkdir -p "$D/backups"
-   cp -p "$D/tokenscale.db" "$D/backups/tokenscale-$(date +%F)-pre-<version>.db"
-   sqlite3 -readonly "$D/backups/tokenscale-<...>.db" "PRAGMA quick_check;"
-   ```
-2. `brew upgrade tokenscale-cli`.
-3. Run any command that opens the database (`tokenscale audit pricing-launch-dates` is read-mostly and also syncs pricing). Migrations apply on open; this is the one moment the schema changes.
-4. Only then, if you want the opt-in service: `brew services start tokenscale-cli`.
+From v0.1.35:
+
+1. `brew upgrade tokenscale-cli`. Nothing changes in the database yet: installing a new version does not migrate, and neither does a Claude Code session starting its MCP server.
+2. `brew services restart tokenscale-cli` if the service is in use, otherwise `tokenscale migrate`. Only `serve`, `scan`, `init` and `migrate` apply migrations. Each first copies the database to `backups/auto-pre-<version>-<UTC time>.db` beside it, keeps the two newest such copies, and migrates nothing if the copy fails. The copy needs free disk the size of the database. `[storage] backup_before_migrate = false` switches it off.
+3. Between steps 1 and 2 the budget tools in new sessions answer with an error naming `tokenscale migrate`. They work again on the first call after step 2; no session restart is needed. Sessions started before step 1 run the old connector until they are restarted.
+
+A release whose reader versions changed re-reads the affected session files on its first scan (every file, for v0.1.35 itself). Stored events are skipped as duplicates.
+
+Backups made by hand in `backups/` under any name not starting `auto-pre-` are never removed. Check a backup with `sqlite3 -readonly <file> "PRAGMA quick_check;"`.
+
+Upgrading to v0.1.34 or earlier, or from a version that old with its service still running: stop the service first (`brew services stop tokenscale-cli`), copy the database by hand, upgrade, then start it. Those versions migrate on any open and do not notice a newer schema while running.
 
 Downgrading is not supported (forward-only). To go back, restore the backup file and install the older version.
 

@@ -52,6 +52,9 @@ use crate::walker::system_time_to_unix_nanos;
 /// state) leaves spool bookkeeping alone.
 const SPOOL_SOURCE_KIND: &str = "claude_code_statusline";
 
+/// Version of the spool reader for `_ingest_file_state` (D33).
+const SPOOL_READER_VERSION: u32 = 1;
+
 /// Spool line format version. Bump when a field changes meaning; the
 /// reader skips lines with a version it does not know.
 ///
@@ -571,6 +574,9 @@ pub async fn ingest_statusline_spool(
     database: &Database,
     spool_dirs: &[PathBuf],
 ) -> Result<SpoolIngestSummary> {
+    // D34: a newer tokenscale may have migrated the database since this
+    // process opened it. Write nothing shaped for the older schema.
+    database.ensure_schema_known().await?;
     let mut summary = SpoolIngestSummary::default();
 
     for spool_dir in spool_dirs {
@@ -606,7 +612,7 @@ pub async fn ingest_statusline_spool(
             let path_string = path.display().to_string();
 
             if let Some(stored) = get_file_state(database, SPOOL_SOURCE_KIND, &path_string).await? {
-                if stored.mtime_ns == mtime_ns && stored.len == len {
+                if stored.is_current(SPOOL_READER_VERSION, mtime_ns, len) {
                     continue;
                 }
             }
@@ -650,7 +656,8 @@ pub async fn ingest_statusline_spool(
                     .await?;
             }
             summary.files_parsed += 1;
-            upsert_file_state(database, SPOOL_SOURCE_KIND, &path_string, mtime_ns, len).await?;
+            upsert_file_state(database, SPOOL_SOURCE_KIND, &path_string, mtime_ns, len, SPOOL_READER_VERSION)
+                .await?;
             debug!(path = %path_string, readings = readings.len(), "ingested status line spool file");
         }
 

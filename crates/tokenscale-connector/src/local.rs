@@ -177,6 +177,27 @@ impl LocalSource {
         }
     }
 
+    /// What a process older than the database reports instead of
+    /// refreshing (D34). The figures are whatever the stored data
+    /// holds: current if the upgraded service is scanning, older if
+    /// nothing is.
+    async fn outdated_process_freshness(&self) -> Freshness {
+        let floor = chrono::Duration::from_std(self.settings.scan_floor)
+            .unwrap_or_else(|_| chrono::Duration::seconds(120));
+        let last_scan = self.last_scan_at().await;
+        Freshness {
+            as_of: last_scan.unwrap_or_else(Utc::now),
+            stale: last_scan.is_none_or(|at| Utc::now() - at > floor),
+            note: Some(format!(
+                "tokenscale was upgraded while this session was running. This connector \
+                 (tokenscale {}) is older than the database and no longer reads new data \
+                 into it; figures are as of the last scan by the upgraded service. Restart \
+                 the Claude Code session to load the new connector.",
+                env!("CARGO_PKG_VERSION")
+            )),
+        }
+    }
+
     async fn refresh_usage(&self) -> Freshness {
         let floor = chrono::Duration::from_std(self.settings.scan_floor)
             .unwrap_or_else(|_| chrono::Duration::seconds(120));
@@ -231,6 +252,11 @@ fn to_u64(value: i64) -> u64 {
 
 impl BudgetDataSource for LocalSource {
     async fn refresh(&self, scope: RefreshScope) -> Freshness {
+        // D34: once a newer tokenscale has migrated the database, this
+        // process reads nothing more into it and says so.
+        if let Ok(Some(_)) = self.database.newer_schema().await {
+            return self.outdated_process_freshness().await;
+        }
         match scope {
             RefreshScope::Windows => {
                 self.collect_if_due().await;
@@ -297,7 +323,8 @@ impl BudgetDataSource for LocalSource {
     }
 
     async fn provider_windows(&self, provider: &str) -> SourceResult<Vec<RateLimitReading>> {
-        if provider == PROVIDER_OPENAI && !self.settings.codex_roots.is_empty() {
+        let outdated = matches!(self.database.newer_schema().await, Ok(Some(_)));
+        if provider == PROVIDER_OPENAI && !self.settings.codex_roots.is_empty() && !outdated {
             // A `stat` per session file when nothing changed. A failure
             // leaves the readings already stored, which carry their age.
             if let Err(error) =

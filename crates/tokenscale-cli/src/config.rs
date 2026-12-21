@@ -226,13 +226,27 @@ impl Default for IngestConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StorageConfig {
     /// Override for the SQLite database path. If unset, a platform-default
     /// is used (`~/Library/Application Support/tokenscale/tokenscale.db` on
     /// macOS; `~/.local/share/tokenscale/tokenscale.db` on Linux).
     pub database_path: Option<PathBuf>,
+    /// Copy the database to `backups/auto-pre-<version>-<time>.db`
+    /// beside it before applying a schema migration, keeping the two
+    /// newest copies (D35). Needs free disk the size of the database.
+    /// With `false`, migrations are applied with no copy made.
+    pub backup_before_migrate: bool,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            database_path: None,
+            backup_before_migrate: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

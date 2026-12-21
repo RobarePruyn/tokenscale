@@ -27,6 +27,29 @@ pub enum StoreError {
         migrated_by: Option<String>,
         binary_version: &'static str,
     },
+
+    /// The database needs migrations and this command is not one that
+    /// applies them (D35). Only `serve`, `scan`, `init` and `migrate`
+    /// change the schema; a session starting an MCP server must not.
+    #[error(
+        "the tokenscale database needs {pending} schema migration(s) (first: {first}) that this command does not apply; run `tokenscale migrate`, or restart the tokenscale service, then try again (tokenscale {binary_version})"
+    )]
+    MigrationPending {
+        pending: usize,
+        first: i64,
+        binary_version: &'static str,
+    },
+
+    /// The copy of the database that precedes a migration could not be
+    /// written, so the migration was not applied (D35).
+    #[error(
+        "could not write the pre-migration backup {}: {reason}; nothing was migrated. Free the space or fix the folder, or set [storage] backup_before_migrate = false to migrate without a backup",
+        .path.display()
+    )]
+    BackupFailed {
+        path: std::path::PathBuf,
+        reason: String,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;

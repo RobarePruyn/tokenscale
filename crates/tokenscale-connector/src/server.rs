@@ -21,6 +21,8 @@
 //! goes to stderr; exit when stdin closes.
 
 use serde_json::{json, Value};
+use std::future::Future;
+use std::pin::Pin;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, warn};
 
@@ -93,9 +95,16 @@ impl RpcError {
     }
 }
 
+/// Opens the data source for a server that started without one. The
+/// error is the text a tool call answers with.
+type Opener<S> = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<S, String>>>>>;
+
 /// The server: a data source, the context tools need, and a clock.
 pub struct McpServer<S> {
-    source: S,
+    /// Filled at construction, or by `opener` on the first tool call
+    /// that finds the source can be opened.
+    source: tokio::sync::OnceCell<S>,
+    opener: Option<Opener<S>>,
     context: ToolContext,
     /// Injected so tests can fix time; production passes `Utc::now`.
     clock: fn() -> chrono::DateTime<chrono::Utc>,
@@ -106,10 +115,43 @@ impl<S: BudgetDataSource> McpServer<S> {
     #[must_use]
     pub fn new(source: S, context: ToolContext) -> Self {
         Self {
-            source,
+            source: tokio::sync::OnceCell::new_with(Some(source)),
+            opener: None,
             context,
             clock: chrono::Utc::now,
         }
+    }
+
+    /// A server whose data source could not be opened yet, for a reason
+    /// that someone can clear while the session runs: the database
+    /// needs a migration this process may not apply (D35). The server
+    /// starts, lists its tools, and each tool call tries `opener`
+    /// again. Until it succeeds a call answers with the opener's error
+    /// as a tool error, which names the command to run; once it
+    /// succeeds the source is kept.
+    #[must_use]
+    pub fn deferred<F, Fut>(opener: F, context: ToolContext) -> Self
+    where
+        F: Fn() -> Fut + 'static,
+        Fut: Future<Output = Result<S, String>> + 'static,
+    {
+        Self {
+            source: tokio::sync::OnceCell::new(),
+            opener: Some(Box::new(move || Box::pin(opener()))),
+            context,
+            clock: chrono::Utc::now,
+        }
+    }
+
+    async fn source(&self) -> Result<&S, String> {
+        self.source
+            .get_or_try_init(|| async {
+                match &self.opener {
+                    Some(opener) => opener().await,
+                    None => Err("the data source is not available".to_owned()),
+                }
+            })
+            .await
     }
 
     #[must_use]
@@ -224,7 +266,17 @@ impl<S: BudgetDataSource> McpServer<S> {
 
         let mut context = self.context.clone();
         context.now = (self.clock)();
-        match call_tool(&self.source, &context, name, arguments).await {
+        let source = match self.source().await {
+            Ok(source) => source,
+            Err(reason) => {
+                warn!(tool = name, %reason, "budget connector: data source not available");
+                return Ok(json!({
+                    "content": [{ "type": "text", "text": reason }],
+                    "isError": true,
+                }));
+            }
+        };
+        match call_tool(source, &context, name, arguments).await {
             Ok(result) => Ok(json!({
                 "content": [{ "type": "text", "text": result.to_string() }],
                 "isError": false,
@@ -388,6 +440,60 @@ mod tests {
             .handle_line(&request.to_string())
             .await
             .expect("a request gets a response")
+    }
+
+    /// D35. A server that starts while the database needs a migration
+    /// lists its tools, answers calls with the reason, and works as
+    /// soon as the migration has been run, without a restart.
+    #[tokio::test]
+    async fn a_deferred_source_is_opened_when_it_becomes_available() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let server: McpServer<FakeSource> = McpServer::deferred(
+            move || {
+                let attempt = counter.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt == 0 {
+                        Err("needs 1 schema migration; run `tokenscale migrate`".to_owned())
+                    } else {
+                        Ok(FakeSource {
+                            now: Some(fixed_now()),
+                            ..FakeSource::default()
+                        })
+                    }
+                }
+            },
+            ToolContext {
+                project_dir: None,
+                thresholds: BudgetThresholds::default(),
+                now: fixed_now(),
+            },
+        )
+        .with_clock(fixed_now);
+
+        let call = |id: u32| {
+            json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": { "name": "model_rates", "arguments": {} } })
+        };
+
+        let listed = ask(&server, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await;
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(attempts.load(Ordering::SeqCst), 0, "listing tools opens nothing");
+
+        let refused = ask(&server, call(2)).await;
+        assert_eq!(refused["result"]["isError"], json!(true));
+        assert!(refused["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("tokenscale migrate"));
+
+        let answered = ask(&server, call(3)).await;
+        assert_eq!(answered["result"]["isError"], json!(false));
+        ask(&server, call(4)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "opened once, then kept");
     }
 
     #[tokio::test]

@@ -58,7 +58,7 @@ use tokenscale_store::{
     delete_file_snapshots_for_source, delete_session_commits_for_source,
     delete_tool_results_for_source, delete_tool_uses_for_source,
     reset_commit_extraction_progress, sync_environmental_factors,
-    sync_pricing, Database, PricingLaunchDateAuditRow, StoreError,
+    sync_pricing, Database, MigrationPolicy, PricingLaunchDateAuditRow, StoreError,
 };
 
 /// Source-kind constant the scan paths key off — mirrors the constant
@@ -126,6 +126,12 @@ enum TopLevelCommand {
         #[arg(long)]
         yes: bool,
     },
+
+    /// Bring the database schema up to this version and exit. Writes a
+    /// backup first (see [storage] backup_before_migrate). `serve` and
+    /// `scan` do the same when they start; other commands never change
+    /// the schema and ask for this one instead.
+    Migrate,
 
     /// Start the local HTTP server and dashboard.
     Serve {
@@ -392,6 +398,7 @@ async fn main() -> Result<()> {
             command_scan(&config_path, mode).await
         }
         TopLevelCommand::Serve { bind } => command_serve(&config_path, bind).await,
+        TopLevelCommand::Migrate => command_migrate(&config_path).await,
         TopLevelCommand::Statusline { .. }
         | TopLevelCommand::Hook { .. }
         | TopLevelCommand::Collect { .. }
@@ -442,11 +449,23 @@ fn initialize_tracing_to_stderr() {
 /// recognise the condition from the code alone.
 pub const EXIT_CODE_SCHEMA_NEWER_THAN_BINARY: i32 = 3;
 
+/// The policy for the commands that may change the schema (D35):
+/// `serve`, `scan`, `init` and `migrate`.
+fn migrating(config: &Config) -> MigrationPolicy {
+    MigrationPolicy::Apply {
+        backup: config.storage.backup_before_migrate,
+    }
+}
+
 /// Open the database, or refuse clearly when a newer tokenscale migrated
 /// it. Every command that touches the database goes through here so the
-/// refusal message and exit code are uniform.
-async fn open_database_or_refuse(database_path: &std::path::Path) -> Result<Database> {
-    match Database::open(database_path).await {
+/// refusal message and exit code are uniform. `policy` says whether this
+/// command may apply a pending migration.
+async fn open_database_or_refuse(
+    database_path: &std::path::Path,
+    policy: MigrationPolicy,
+) -> Result<Database> {
+    match Database::open(database_path, policy).await {
         Ok(database) => Ok(database),
         Err(StoreError::SchemaNewerThanBinary {
             migration,
@@ -502,11 +521,74 @@ async fn command_init(config_path: &std::path::Path) -> Result<()> {
 
     let config = Config::load_or_default(config_path)?;
     let database_path = config.effective_database_path()?;
-    let database = open_database_or_refuse(&database_path).await?;
+    let database = open_database_or_refuse(&database_path, migrating(&config)).await?;
     drop(database);
     info!(path = %database_path.display(), "database initialized");
     println!("Database initialized at {}", database_path.display());
     Ok(())
+}
+
+/// Implementation of `tokenscale migrate`: bring the schema current,
+/// with a backup first, and say what was done.
+async fn command_migrate(config_path: &std::path::Path) -> Result<()> {
+    let config = Config::load_or_default(config_path)?;
+    let database_path = config.effective_database_path()?;
+    let database = open_database_or_refuse(&database_path, migrating(&config)).await?;
+    let report = database.open_report();
+    if report.migrations_applied == 0 {
+        println!(
+            "Schema is current for tokenscale {}; nothing to migrate.",
+            env!("CARGO_PKG_VERSION")
+        );
+    } else {
+        if let Some(backup) = &report.backup {
+            println!("Backup written to {}", backup.display());
+        }
+        println!(
+            "Applied {} migration(s); schema is current for tokenscale {}.",
+            report.migrations_applied,
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+    Ok(())
+}
+
+/// A newer tokenscale has migrated the database under this running
+/// `serve` (D34). Stop writing and get out of the way, in a manner that
+/// leaves the new version running where that is possible.
+///
+/// The process replaces itself with the program it was started as
+/// (`argv[0]`, which under the Homebrew service is the `opt` link and so
+/// now names the upgraded binary). That restarts the server on the new
+/// version under launchd, under systemd and in a terminal alike, with no
+/// dependence on a service manager's restart rules: the Homebrew plist
+/// restarts only on a crash signal, never on an exit code. It cannot
+/// loop: if the program found there is no newer, it refuses the database
+/// at startup with exit code 3, and that refusal does not come back
+/// here. Where the replacement cannot be started, exit with code 3.
+fn restart_for_newer_schema(migration: i64) -> ! {
+    warn!(
+        migration,
+        running = env!("CARGO_PKG_VERSION"),
+        "a newer tokenscale has migrated the database; this process stops writing and restarts"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let mut arguments = std::env::args_os();
+        if let Some(program) = arguments.next() {
+            // `exec` returns only when it failed.
+            let error = std::process::Command::new(&program).args(arguments).exec();
+            warn!(program = %program.to_string_lossy(), %error, "could not restart; exiting");
+        }
+    }
+    eprintln!(
+        "tokenscale {}: the database now contains migration {migration}, applied by a newer \
+         tokenscale. This server has stopped; start it again with the upgraded version (for \
+         Homebrew: brew services restart tokenscale-cli).",
+        env!("CARGO_PKG_VERSION")
+    );
+    std::process::exit(EXIT_CODE_SCHEMA_NEWER_THAN_BINARY);
 }
 
 /// Implementation of `tokenscale serve`.
@@ -517,7 +599,7 @@ async fn command_init(config_path: &std::path::Path) -> Result<()> {
 async fn command_serve(config_path: &std::path::Path, bind_override: Option<String>) -> Result<()> {
     let config = Config::load_or_default(config_path)?;
     let database_path = config.effective_database_path()?;
-    let database = open_database_or_refuse(&database_path).await?;
+    let database = open_database_or_refuse(&database_path, migrating(&config)).await?;
 
     let pricing = load_pricing(&config)?;
     // Hard gate: pricing must be production-verified and no row may
@@ -828,6 +910,12 @@ fn spawn_auto_scan_loop(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
+            // D34: checked before every batch of writes, not only when
+            // the process opened the file. The scans check again
+            // themselves, for the callers that are not this loop.
+            if let Ok(Some(migration)) = database.newer_schema().await {
+                restart_for_newer_schema(migration);
+            }
             match run_scan_multi(&database, &claude_code_roots, capture_raw_payloads).await {
                 Ok(summary) if summary.events_inserted > 0 || summary.files_parsed > 0 => {
                     info!(?summary, "auto-scan ingested fresh data");
@@ -909,6 +997,11 @@ scan_interval_seconds = 60
 # ~/.local/share/tokenscale/tokenscale.db on Linux,
 # ~/Library/Application Support/tokenscale/tokenscale.db on macOS.
 # database_path = \"/path/to/tokenscale.db\"
+# Before a schema migration, `serve`, `scan`, `init` and `migrate` copy the
+# database to backups/auto-pre-<version>-<time>.db beside it and keep the two
+# newest copies. Needs free disk the size of the database. Set to false to
+# migrate without a copy.
+# backup_before_migrate = true
 
 [server]
 bind = \"127.0.0.1:8787\"
@@ -1005,7 +1098,7 @@ fn load_factors(config: &Config) -> Result<EnvironmentalFactorsFile> {
 async fn command_scan(config_path: &std::path::Path, mode: ScanMode) -> Result<()> {
     let config = Config::load_or_default(config_path)?;
     let database_path = config.effective_database_path()?;
-    let database = open_database_or_refuse(&database_path).await?;
+    let database = open_database_or_refuse(&database_path, migrating(&config)).await?;
 
     if matches!(mode, ScanMode::Rebuild) {
         // v0.1.18 / Issue #6 fix: the wipe set now covers all five
@@ -1351,7 +1444,7 @@ fn command_collect(
 /// `tokenscale mcp` and `tokenscale budget` need it.
 async fn open_budget_source(config: &Config) -> Result<LocalSource> {
     let database_path = config.effective_database_path()?;
-    let database = open_database_or_refuse(&database_path).await?;
+    let database = open_database_or_refuse(&database_path, MigrationPolicy::RequireCurrent).await?;
 
     // Costs come from the `pricing` table, which `serve` fills at
     // startup. Someone who only scans never ran that, so the connector
@@ -1399,7 +1492,6 @@ async fn open_budget_source(config: &Config) -> Result<LocalSource> {
 /// Implementation of `tokenscale mcp`.
 async fn command_mcp(config_path: &std::path::Path) -> Result<()> {
     let config = Config::load_or_default(config_path)?;
-    let source = open_budget_source(&config).await?;
     let context = ToolContext {
         project_dir: std::env::var("CLAUDE_PROJECT_DIR")
             .ok()
@@ -1407,7 +1499,32 @@ async fn command_mcp(config_path: &std::path::Path) -> Result<()> {
         thresholds: budget_thresholds(&config),
         now: chrono::Utc::now(),
     };
-    let server = McpServer::new(source, context);
+    let server = match open_budget_source(&config).await {
+        Ok(source) => McpServer::new(source, context),
+        // D35: a session start never changes the schema. The server
+        // still starts, each tool call says what to run, and the first
+        // call after the migration opens the database without a restart.
+        Err(error)
+            if matches!(
+                error.downcast_ref::<StoreError>(),
+                Some(StoreError::MigrationPending { .. })
+            ) =>
+        {
+            warn!(%error, "budget connector: the database needs a migration; tools will say so until it is applied");
+            McpServer::deferred(
+                move || {
+                    let config = config.clone();
+                    async move {
+                        open_budget_source(&config)
+                            .await
+                            .map_err(|error| format!("{error:#}"))
+                    }
+                },
+                context,
+            )
+        }
+        Err(error) => return Err(error),
+    };
     server
         .serve(
             tokio::io::BufReader::new(tokio::io::stdin()),
@@ -1509,7 +1626,7 @@ async fn command_budget(config_path: &std::path::Path, action: &BudgetAction, co
 async fn command_backfill_captures(config_path: &std::path::Path) -> Result<()> {
     let config = Config::load_or_default(config_path)?;
     let database_path = config.effective_database_path()?;
-    let database = open_database_or_refuse(&database_path).await?;
+    let database = open_database_or_refuse(&database_path, MigrationPolicy::RequireCurrent).await?;
 
     println!(
         "Backfilling event captures from stored raw payloads in {} ...",
@@ -1581,7 +1698,7 @@ async fn command_backfill_captures(config_path: &std::path::Path) -> Result<()> 
 async fn command_audit_pricing_launch_dates(config_path: &std::path::Path) -> Result<()> {
     let config = Config::load_or_default(config_path)?;
     let database_path = config.effective_database_path()?;
-    let database = open_database_or_refuse(&database_path).await?;
+    let database = open_database_or_refuse(&database_path, MigrationPolicy::RequireCurrent).await?;
 
     // Sync pricing first so the audit reflects the on-disk pricing.toml,
     // not whatever the last `serve` happened to load.

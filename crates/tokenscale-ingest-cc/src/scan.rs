@@ -23,6 +23,11 @@ use crate::walker::{walk_claude_code_roots, JsonlFile};
 
 const SOURCE_KIND: &str = "claude_code";
 
+/// Version of this reader for `_ingest_file_state` (D33). Raise it when
+/// the scan starts storing something more from a transcript, so files
+/// an earlier reader marked are read again.
+const READER_VERSION: u32 = 1;
+
 /// Aggregated outcome of a `run_scan` call. Suitable for logging or showing
 /// the user.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +129,9 @@ async fn run_scan_over_files(
     candidate_files: Vec<JsonlFile>,
     capture_raw_payloads: bool,
 ) -> Result<ScanSummary> {
+    // D34: a newer tokenscale may have migrated the database since this
+    // process opened it. Write nothing shaped for the older schema.
+    database.ensure_schema_known().await?;
     let mut summary = ScanSummary {
         files_seen: candidate_files.len(),
         ..ScanSummary::default()
@@ -198,7 +206,7 @@ async fn scan_one_file(
     let path_string = jsonl_file.path.display().to_string();
 
     if let Some(stored_state) = get_file_state(database, SOURCE_KIND, &path_string).await? {
-        if stored_state.mtime_ns == jsonl_file.mtime_ns && stored_state.len == jsonl_file.len {
+        if stored_state.is_current(READER_VERSION, jsonl_file.mtime_ns, jsonl_file.len) {
             debug!(path = %path_string, "skipping (mtime + len unchanged)");
             return Ok(FileOutcome::Skipped);
         }
@@ -307,6 +315,7 @@ async fn scan_one_file(
         &path_string,
         jsonl_file.mtime_ns,
         jsonl_file.len,
+        READER_VERSION,
     )
     .await?;
 
