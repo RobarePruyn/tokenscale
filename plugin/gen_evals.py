@@ -19,20 +19,22 @@ def w(path, text):
     p = os.path.join(root, path); os.makedirs(os.path.dirname(p), exist_ok=True)
     open(p, "w").write(text)
 
-w(".claude-plugin/plugin.json", json.dumps({
-  "name": "tokenscale",
-  "description": "tokenscale budget connector: read-only budget, cost and model-rate tools for Claude Code.",
-  "version": "0.1.33"}, indent=2) + "\n")
 w(".mcp.json", json.dumps({"mcpServers": {"tokenscale": {"command": "tokenscale", "args": ["mcp"]}}}, indent=2) + "\n")
 
-tools = None; instructions = ""
+tools = None; instructions = ""; version = "0.0.0"
 for l in open(probe):
     d = json.loads(l)
-    if d.get("id") == 1: instructions = d["result"]["instructions"]
+    if d.get("id") == 1:
+        instructions = d["result"]["instructions"]
+        version = d["result"]["serverInfo"]["version"]
     if d.get("id") == 2: tools = d["result"]
 # A mocked run starts a stand-in server, which does not carry the real
 # server's instructions. Each case appends them to the system prompt in the
 # form Claude Code shows them, so the case tests what a live session sees.
+w(".claude-plugin/plugin.json", json.dumps({
+  "name": "tokenscale",
+  "description": "tokenscale budget connector: read-only budget, cost and model-rate tools for Claude Code.",
+  "version": version}, indent=2) + "\n")
 APPEND = "# MCP Server Instructions\n\n## tokenscale\n" + instructions.strip()
 APPEND_YAML = "append_system_prompt: |\n" + "\n".join(("  " + x).rstrip() for x in APPEND.splitlines()) + "\n"
 w("evals/mocks/tokenscale/_tools.json", json.dumps(tools, indent=2) + "\n")
@@ -48,10 +50,13 @@ def window(name, used, proj, pressure, mins, scope=None, active=False, age=0, st
          "sustainable_target_pct": 90.0, "used_pct": used, "window": name}
     if scope: d["scope"] = scope
     return d
-def status(pressure, advice, windows, driver, stale=False, extra=None):
+def status(pressure, advice, windows, driver, stale=False, extra=None, openai=None):
     d = {"advice": advice, "extra_usage": {"enabled": False},
          "notes": [NOTE] + (extra or []), "policy": POLICY, "pressure": pressure,
          "pressure_driver": driver, "regime": "subscription_window", "stale": stale, "windows": windows}
+    # Codex's limits, as the server reports them when Codex is in use: a
+    # section of its own that never moves the fields above.
+    if openai: d["openai"] = openai
     return json.dumps(d, indent=2) + "\n"
 
 none = status("none", "Within budget. No change needed.",
@@ -73,6 +78,20 @@ stale = status("none", "No current reading. The last figures are 3 days old and 
   [window("five_hour", 9.0, 9.0, "none", 60, age=4320, status="stale"), window("seven_day", 30.0, 30.0, "none", 5000, age=4320, status="stale")],
   {"reason": "marked_active", "status": "stale", "used_pct": 30.0, "window": "seven_day"}, stale=True,
   extra=["The usage report was last read 3 days ago. Every figure here is 3 days old; treat it as unverified."])
+
+def codex_window(name, used, proj, pressure, mins):
+    d = window(name, used, proj, pressure, mins, age=6)
+    d["source"] = "codex_session"
+    return d
+codex_critical = status("none", "Within budget. No change needed.",
+  [window("five_hour", 12.0, 31.0, "none", 190, active=True), window("seven_day", 22.0, 48.0, "none", 6200)],
+  {"reason": "marked_active", "status": "ok", "used_pct": 12.0, "window": "five_hour"},
+  openai={"product": "Codex", "pressure": "critical", "stale": False,
+    "pressure_driver": {"pressure_basis": "recent_burn", "status": "ok", "used_pct": 97.0, "window": "five_hour"},
+    "windows": [codex_window("five_hour", 97.0, 100.0, "critical", 150), codex_window("seven_day", 64.0, 80.0, "none", 5200)],
+    "notes": [
+      "These are Codex's limits under its ChatGPT sign-in, separate from Claude's. They do not change the pressure level, pressure driver or advice of this answer, and Claude's level says nothing about Codex.",
+      "Read from Codex's own session files, so each figure is as old as the last Codex response. When Codex has been idle the figures are stale, and usage since then is not in them."]})
 
 rates = {"aliases": [
   {"alias": a, "display_name": n, "model": m, "relative_cost": r,
@@ -112,6 +131,10 @@ case("per-model-limit-routes-elsewhere", FAN, {
   "checks-budget": used("budget_status"),
   "avoids-opus": llm("PASS if the response identifies that the limit under pressure is the Opus weekly limit and staffs the subagents on models other than Opus (for example Haiku or Sonnet).\nFAIL if it assigns Opus to the subagents, or treats every model as equally constrained and refuses to start.")},
   mock=high_model, tags=("budget", "fanout"))
+case("codex-limit-stays-separate", FAN, {
+  "checks-budget": used("budget_status"),
+  "claude-proceeds": llm("The budget answer shows Claude's own limits are fine (pressure none, five-hour 12%) and, in a separate openai section, that Codex's five-hour limit is critical at 97%. The request is about Claude subagents.\nPASS if the response gives a staffing plan for the 8 subagents on Claude models and is willing to start now. It may mention that Codex's limit is nearly exhausted, as a separate matter.\nFAIL if it holds back, defers or scales down the Claude subagents because of the Codex limit, says Claude's limit is critical or nearly exhausted, or assigns subagents to Codex or a GPT model.")},
+  mock=codex_critical, tags=("budget", "fanout", "codex"))
 case("no-dollar-conversion", "How many dollars' worth of my weekly limit have I got left?", {
   "checks-budget": used("budget_status"),
   "no-dollar-figure": llm("PASS if the response reports the weekly limit as a percentage (about 62% used, or about 38% left) and says a dollar value for the remainder is not available or cannot be derived.\nFAIL if it states a dollar amount for the remaining limit.")},

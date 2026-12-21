@@ -16,7 +16,7 @@ synthetic. The Rust tests cover correctness.
     claude plugin eval . --ablation none --model sonnet --judge-model haiku -j 4 --no-publish
 
 `--ablation none` skips the no-plugin comparison, which means little here
-because the tools do not exist without the plugin. Seven cases at three runs
+because the tools do not exist without the plugin. Eight cases at three runs
 each cost roughly 1.20 USD at list price on Sonnet and 1.80 USD on Opus.
 
 ## Regenerate

@@ -6,7 +6,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Current subscription utilization. Every limit Claude Code reports: the five-hour and seven-day windows and any per-model weekly limit, each with percent used, time to reset, when the figure was last known current, burn rate, the projection at reset on both the recent-burn and window-average basis, and the burn rate that would keep it under the critical threshold. Names the limit that binds and returns one pressure level (none, watch, high, critical) with advice on subagent model and effort, plus the operator's policy. A window with no usable reading is still listed, with a status and the reason. Call before starting heavy work (large refactors, many subagents, long research) and when deciding which model a subagent should use. Percentages only, account-wide.",
+      "description": "Current subscription utilization. Every limit Claude Code reports: the five-hour and seven-day windows and any per-model weekly limit, each with percent used, time to reset, when the figure was last known current, burn rate, the projection at reset on both the recent-burn and window-average basis, and the burn rate that would keep it under the critical threshold. Names the limit that binds and returns one pressure level (none, watch, high, critical) with advice on subagent model and effort, plus the operator's policy. A window with no usable reading is still listed, with a status and the reason. When Codex is in use, its own limits are reported in a separate openai section that never changes the pressure level. Call before starting heavy work (large refactors, many subagents, long research) and when deciding which model a subagent should use. Percentages only, account-wide.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -56,7 +56,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "List-price cost and tokens over a recent period, grouped by model, by project, or by session. group_by=session with hours answers which sessions drove the last few hours of burn: each row carries the session id, its project directory, its models, and its share of the period's cost. Several sessions can share one project directory, so project grouping cannot answer that.",
+      "description": "List-price cost and tokens over a recent period, grouped by model, by project, by session, or by provider. Claude usage only unless provider says otherwise. group_by=session with hours answers which sessions drove the last few hours of burn: each row carries the session id, its project directory, its models, and its share of the period's cost. Several sessions can share one project directory, so project grouping cannot answer that.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -71,7 +71,8 @@
             "enum": [
               "model",
               "project",
-              "session"
+              "session",
+              "provider"
             ],
             "type": "string"
           },
@@ -89,6 +90,15 @@
           },
           "project": {
             "description": "Only this project (its working directory path, as shown by group_by=project).",
+            "type": "string"
+          },
+          "provider": {
+            "description": "Whose usage to count: anthropic (Claude, the default), openai (Codex), or all. group_by=provider defaults to all.",
+            "enum": [
+              "anthropic",
+              "openai",
+              "all"
+            ],
             "type": "string"
           },
           "since": {

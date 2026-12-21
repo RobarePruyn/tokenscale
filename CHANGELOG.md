@@ -8,6 +8,9 @@ Newest releases on top. Unreleased changes accumulate under `## Unreleased`.
 
 ## Unreleased
 
+- **Fast mode priced for GPT-6.3 Astra and GPT-6 Luna.** `pricing.toml` 1.9 adds a 2x Fast-mode modifier for both, valid from 2026-12-21. No published statement dates Fast mode for either model; the date is the first day OpenAI's costs API showed it billed at 2x, in a usage test whose token counts and Standard rates matched this file exactly. Earlier Fast requests on these models stay priced at Standard and counted as unsourced. No stored figure moves: no Codex event so far is in Fast mode. Details in the corrections log of `docs/cost-methodology.md`.
+- **Eval suite.** `plugin/` regenerated from the v0.1.35 connector, with an eighth case: a critical Codex limit must not hold back Claude subagents.
+
 ---
 
 ## v0.1.35, 2026-12-21
