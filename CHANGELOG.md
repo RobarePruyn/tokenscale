@@ -8,6 +8,14 @@ Newest releases on top. Unreleased changes accumulate under `## Unreleased`.
 
 ## Unreleased
 
+---
+
+## v0.1.36, 2026-12-22
+
+**Claude Opus 5.6 and Claude Sonnet 5.6, and OpenAI API usage.** Two additions. The first gives the two models launched on 2026-12-21 their price and energy rows; events already stored for them showed 0.00 USD under v0.1.35 and are priced once this build's `serve` has started, because cost is computed when it is asked for. The second is phase 3 of `docs/roadmap-openai-codex-source.md`.
+
+**After upgrading:** restart the service (`brew services restart tokenscale-cli`) or run `tokenscale migrate`. The migration is FORWARD-ONLY; a backup is written first (`backups/auto-pre-0.1.36-<time>.db`).
+
 - **Claude Opus 5.6 and Claude Sonnet 5.6.** Both launched on 2026-12-21 (`docs/roadmap-model-additions-5-6.md`, D1 to D5, signed off 2026-12-22).
   - **Prices (`pricing.toml` 1.10):** `claude-opus-5-6` at 4 / 20 USD per MTok with cache reads at 0.20, and `claude-sonnet-5-6` at 2 / 10 with cache reads at 0.10, both from 2026-12-21 and both identical to their 5.5 predecessors. Both join the US-only inference modifier (1.1x). Opus 5.6 gets a Fast mode modifier at 2x; on launch day that price applied on Google Cloud only, and the row is in place so a fast event is never priced at the standard rate.
   - **Energy (`environmental-factors.toml` 0.10):** each model is held flat against its predecessor (Opus 288 / 1,440 Wh per MTok, band 45; Sonnet 195 / 965, band 40). Both rows are estimates: Anthropic published no compute or energy statement for either model.
@@ -23,7 +31,7 @@ Newest releases on top. Unreleased changes accumulate under `## Unreleased`.
   - **Config:** a config file with an `[openai_api]` section is refused by v0.1.35 and earlier. Add it only after upgrading.
   - **Slow or failing answers from OpenAI are retried.** Each request may take 120 seconds and is tried up to four times on HTTP 5xx, HTTP 429 or no answer. Nothing is stored unless every page of both endpoints was read.
   - **Checked against real data** on a copy of a production database (2026-12-22): 20 requests, 22,780 input tokens, 467 output tokens and 0.03752232 USD, equal to the bill and to the list-price check; a second read changed nothing.
-  - **Tests:** 424 pass (410 at v0.1.35). The recorded pages of the 2026-12-21 usage test give exactly 20 requests, 22,780 input tokens, 467 output tokens and 0.03752232 USD, and the stored buckets priced from `pricing.toml` equal the bill. The check against the live endpoints is still owed.
+  - **Tests:** 425 pass (410 at v0.1.35). The recorded pages of the 2026-12-21 usage test give exactly 20 requests, 22,780 input tokens, 467 output tokens and 0.03752232 USD, and the stored buckets priced from `pricing.toml` equal the bill. The check against the live endpoints is still owed.
 - **Eval suite.** `plugin/` regenerated from the v0.1.35 connector, with an eighth case: a critical Codex limit must not hold back Claude subagents.
 
 ---
