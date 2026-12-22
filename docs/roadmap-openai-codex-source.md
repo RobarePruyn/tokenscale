@@ -438,6 +438,6 @@ The first is recommended. Because no read-only scope was found for admin keys, t
 **Not done:**
 
 - **Do closed buckets change?** The 2026-12-21 21:00 bucket and the day's cost lines were the same seven hours later (the read above). One more read is due about 2026-12-28; the 48-hour and 7-day replace windows are provisional until then.
-- **The timer on the Studio.** Not installed.
+- **The timer on the Studio.** Installed 2026-12-22, after v0.1.36 went live there: a launchd agent runs `tokenscale collect openai-api` hourly, with the key supplied from 1Password by a service account that can only read. The agent and its wrapper are the maintainer's own machine configuration and are not part of this repository; the product's side is unchanged (one environment variable, any scheduler). First live read: 20 requests, 0.03752232 USD, equal to the real-data check.
 - **An older binary and the new config section.** A config file with `[openai_api]` is refused by v0.1.35 and earlier, which reject unknown sections. Add the section only after upgrading.
 
