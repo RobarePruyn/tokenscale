@@ -407,8 +407,8 @@ mod schema_guard_tests {
 
     /// A migration no build ships, as a newer tokenscale would leave.
     const FUTURE_MIGRATION: i64 = 99_991_231_000_001;
-    /// The newest migration: D33's `reader_stamp` column.
-    const READER_STAMP_MIGRATION: i64 = 20_261_221_000_001;
+    /// The newest migration: the OpenAI API usage tables.
+    const NEWEST_MIGRATION: i64 = 20_261_221_000_002;
 
     #[tokio::test]
     async fn fresh_database_records_the_migrating_version() {
@@ -478,19 +478,22 @@ mod schema_guard_tests {
         ));
     }
 
-    /// Put a migrated database file back to how the previous release
-    /// left it: the newest migration (D33's `reader_stamp` column)
-    /// undone and unrecorded.
+    /// Put a migrated database file back to how the build before the
+    /// newest migration left it: that migration (the OpenAI API usage
+    /// tables and their `sources` row) undone and unrecorded.
     async fn make_one_migration_pending(path: &Path) {
         let database = Database::open(path, MigrationPolicy::Apply { backup: false })
             .await
             .unwrap();
         let newest = *known_migrations().last().unwrap();
-        assert_eq!(newest, READER_STAMP_MIGRATION, "update this helper for the newest migration");
-        sqlx::query("ALTER TABLE _ingest_file_state DROP COLUMN reader_stamp")
-            .execute(database.pool())
-            .await
-            .unwrap();
+        assert_eq!(newest, NEWEST_MIGRATION, "update this helper for the newest migration");
+        for undo in [
+            "DROP TABLE api_usage_buckets",
+            "DROP TABLE api_cost_lines",
+            "DELETE FROM sources WHERE kind = 'openai_api'",
+        ] {
+            sqlx::query(undo).execute(database.pool()).await.unwrap();
+        }
         sqlx::query("DELETE FROM _sqlx_migrations WHERE version = ?")
             .bind(newest)
             .execute(database.pool())
@@ -525,7 +528,7 @@ mod schema_guard_tests {
             .unwrap_err();
         match &error {
             StoreError::MigrationPending { pending, first, .. } => {
-                assert_eq!((*pending, *first), (1, READER_STAMP_MIGRATION));
+                assert_eq!((*pending, *first), (1, NEWEST_MIGRATION));
             }
             other => panic!("expected MigrationPending, got {other:?}"),
         }
@@ -598,7 +601,7 @@ mod schema_guard_tests {
         let pool = SqlitePoolOptions::new().connect_with(options).await.unwrap();
         assert_eq!(
             pending_migrations(&applied_migrations(&pool).await.unwrap()),
-            vec![READER_STAMP_MIGRATION]
+            vec![NEWEST_MIGRATION]
         );
         pool.close().await;
 

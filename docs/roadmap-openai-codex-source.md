@@ -1,6 +1,6 @@
 # OpenAI as a second provider: Codex usage, prices and limits
 
-**Status:** D24 to D31 and D-R18 signed off by the maintainer 2026-12-15, as recommended. D32 (OpenAI API usage) was added the same day at the maintainer's request and approved. Phase 1 released as v0.1.33 on 2026-12-19 (section 7). Phase 2 released as v0.1.34 on 2026-12-20 (section 8). D33 to D35 (section 9) were proposed on 2026-12-21 after an upgrade went wrong on the Studio, signed off by the maintainer the same day, and built as v0.1.35.
+**Status:** D24 to D31 and D-R18 signed off by the maintainer 2026-12-15, as recommended. D32 (OpenAI API usage) was added the same day at the maintainer's request and approved. Phase 1 released as v0.1.33 on 2026-12-19 (section 7). Phase 2 released as v0.1.34 on 2026-12-20 (section 8). D33 to D35 (section 9) were proposed on 2026-12-21 after an upgrade went wrong on the Studio, signed off by the maintainer the same day, and built as v0.1.35. D32 is worked out in section 10 (D36 to D41), signed off by the maintainer on 2026-12-21 and built, unreleased; its check against real data passed on 2026-12-22 (UTC) on a copy of the production database.
 
 **Origin:** the maintainer asked on 2026-12-15 to integrate OpenAI (ChatGPT and Codex). Steward (the Mediacast coordination session) supplied scoping notes written 2026-12-14 and its requirements on 2026-12-15. Points taken from those notes are marked "Steward"; the others were checked here against the code, the files on disk or OpenAI's pages.
 
@@ -135,6 +135,8 @@ A Codex reading is only as fresh as the last Codex request, so it goes stale whe
 **Recommendation:** restore the provider filter, defaulting to all providers, and label the total when it covers more than one.
 
 ### D32. OpenAI API usage (design proposed, not signed off)
+
+**Superseded in detail by section 10**, which rests on a real usage test and replaces the recommendation below where they differ.
 
 The maintainer wants API use tracked. OpenAI has two organization endpoints, both called with an admin key:
 
@@ -314,4 +316,128 @@ The three decisions are built as signed off. Where the build departs from the wo
 7. **Measured on a copy of the Studio database, 2026-12-21:** backup 6.7 seconds and 2.51 GB for a 2.56 GB database; the one-time re-read 21 seconds for 3,622 transcripts and 7 Codex files (183,070 duplicates skipped, none inserted twice). Replaying the 2026-12-21 fault on the copy, the next scan restored all 216 Codex limit readings.
 
 **What v0.1.35 does not fix:** v0.1.34 and earlier have none of this. During the upgrade to v0.1.35 itself, an older `serve` or MCP server still running keeps writing as before; D33 makes its file marks harmless, and nothing else it writes is known to be wrong. From v0.1.35 on, the sequence is: the package is upgraded, nothing migrates until the service is restarted or `tokenscale migrate` is run, and until then new sessions are told so.
+
+## 10. OpenAI API usage in detail (D36 to D41)
+
+**Status:** proposed 2026-12-21 and signed off by the maintainer the same day ("Agreed on all"), with two answers: the admin key is to be kept in the Claude vault of 1Password, and the key in use is already limited to reading usage. Built the same day and not yet released; see "As built" at the end of this section. The check against real data passed on 2026-12-22 (UTC), after the key was moved to the Claude vault.
+
+### Evidence, 2026-12-21
+
+A usage test was run that day by the model-eval session, with the maintainer's go: 20 synthetic requests in one project, 10 each on GPT-6.3 Astra and GPT-6 Luna, two of them asking for service tier `priority`. Its per-request record was compared with OpenAI's organization endpoints, read with an admin key between 21:49 and 22:33 UTC. The documentation was read the same day by a subagent, which saw page summaries and only part of the long usage page; a point marked "docs" below needs a second look before it is quoted anywhere.
+
+| Question | Finding | From |
+|---|---|---|
+| Do the counts agree? | Exactly. 20 requests; 22,780 input tokens, of which 220 uncached, 16,824 cached and 5,736 written to cache; 467 output | Test |
+| What does `input_tokens` include? | Cached and cache-write tokens. `input_uncached_tokens` is given separately | Test |
+| Cache-write lifetimes | Split: `input_cache_write_30m_tokens` and `input_cache_write_12h_tokens` | Test |
+| Reasoning tokens | Not reported. They are inside output only | Test |
+| Bucket widths, usage | `1m`, `1h`, `1d`. `15m` is refused. Page limits 1,440, 168 and 31 buckets | Test, docs |
+| Bucket widths, costs | `1d` only; `1h` is refused. Up to 180 buckets a page | Test, docs |
+| Grouping, usage | `project_id`, `user_id`, `api_key_id`, `model`, `batch`, `service_tier` all at once works. Docs add `api_source` and `completion_window` | Test, docs |
+| Grouping, costs | `project_id`, `line_item`, `api_key_id` works. Docs add `user_id`, `model_family`, `api_source`, `completion_window` | Test, docs |
+| Service tier | A `priority` request comes back as `fast` and is reported as `fast-tier`; others as `default` | Test |
+| Cost fields | `amount` and `list_amount` (list price before discounts; docs say null before 2026-12-17), `line_item`, and when grouped `model`, `model_family`, `token_type`, `quantity`. Line items read like "fast mode \| gpt-6.3-astra, input" | Test, docs |
+| Do costs match our prices? | Yes, to the last digit: 0.03752232 USD, equal to the buckets priced from `pricing.toml` 1.9 | Test |
+| How late is the data? | Requests at 21:41 were in both endpoints by 21:49. Whether a closed bucket can change later is not documented and not yet tested | Test, docs |
+| Refused requests | 20 requests refused with HTTP 429 (no credit) at 19:14 appear in neither endpoint | Test |
+| Is Codex in here? | No. Codex under its ChatGPT sign-in made 135 responses on the Studio from 2026-12-14 to 2026-12-21; the organization's usage since 2026-12-01 holds only the 20 test requests | Test |
+| Personal data in results | `user_id` on usage rows; `user_email`, `organization_name` and `project_name` on cost rows | Test |
+| Can the key be read-only? | The create-key reference shows a name and an expiry, no scope. A help article speaks of "Usage API read access". Unresolved | Docs |
+| Other usage endpoints | Embeddings, images, audio, moderations, vector stores, code interpreter, web search calls, file search calls. Not sampled | Docs |
+
+### D36. A source of its own, stored as buckets
+
+**Recommendation:** source kind `openai_api`, provider `openai`, in a new crate. One table, `api_usage_buckets`, one row per hour, project, key, model, service tier and batch flag, holding the request count and five token counts (uncached input, cached input, 30-minute writes, 12-hour writes, output).
+
+- Buckets are not events. `events` is one row per request with insert-and-ignore; a bucket is a total that is read again and replaced. Putting buckets in `events` would give every per-request query a row that is really many requests.
+- Hourly, not per minute: an hour is what the cost side and the budget tools can use, and a day at one-minute width is 1,440 rows per key and model.
+- The table carries a `provider` column so Anthropic's organization usage report can use it later. Nothing is built for Anthropic here.
+- Each read fetches the last 48 hours and replaces those rows; older rows are left alone. 48 hours is a guess until the revision question below is answered.
+- No energy figure: there is no factor for the GPT-6 models (D-R18). These buckets count as missing a factor.
+
+**Migration:** forward-only and additive (the `sources` row and the tables of D36 and D37).
+
+### D37. Cost is what OpenAI billed, with ours beside it as a check
+
+**Recommendation:** a second table, `api_cost_lines`: one row per day, project and line item, with `amount` and `list_amount`. Each read replaces the last seven days. Reports show the billed amount as the cost of API use. The buckets priced from `pricing.toml` are shown beside it, and a difference beyond rounding is reported as a note.
+
+- This is the first source where a dollar figure is money spent. Everything else in TokenScale is a list-price estimate of subscription use. The two must never be added together (see D40).
+- The comparison doubles as a price check for OpenAI: when our file is wrong or OpenAI changes a rate, the two columns part. On 2026-12-21 they agreed exactly, and the same comparison is what showed Fast mode billed at 2x.
+- Costs cover every line item, including the usage endpoints D41 leaves out, so the money is complete even where the token detail is not.
+
+### D38. What is not stored
+
+**Recommendation:** store project ids and key ids. Do not store `user_id`, `user_email`, `organization_name`, `organization_id` or `project_name`. Requests do not ask for the user grouping at all.
+
+- A key id is an identifier, not a secret; it is what lets a report say which key spent what.
+- A project can be given a readable label in the config file, which stays on the machine. The API's own names are not copied into the database.
+
+### D39. The admin key
+
+The constraint from Steward: the key is held in 1Password and never given to a Claude session.
+
+**Recommendation:**
+
+- A one-shot command, `tokenscale collect openai-api`, is the only code that reads the key, and only from the environment variable `OPENAI_ADMIN_KEY`. It reads the two endpoints, writes the tables, and exits.
+- The key is never read from the config file and never written to the database, a spool file or a log. Error text from OpenAI is passed through a filter that removes the key before it is logged.
+- `serve`, `mcp`, the hook and the status line never hold the key. They read the stored tables. A Claude session therefore sees figures, never the credential.
+- The command is run on a timer by something outside TokenScale that can supply the variable from 1Password, for example a launchd agent that wraps it in `op-env --strict`. With no key in the environment the command says so and exits; nothing else is affected.
+
+**For the maintainer to decide:** how the Studio supplies the key unattended. The choices seen:
+
+| Choice | Unattended | Cost |
+|---|---|---|
+| A 1Password service account that can read the item, used by a launchd agent | Yes | A service-account token on the Studio; the item must be in a vault that account can read |
+| Run the command by hand when a figure is wanted | No | Figures are as old as the last run, and the tools must say so |
+| A macOS Keychain item read by the launchd agent | Yes | The key leaves 1Password, against the constraint as written |
+
+The first is recommended. Because no read-only scope was found for admin keys, the key can also manage the organization; the short-lived, single-purpose process is what limits its exposure.
+
+### D40. Reporting: never merged with Codex or Claude
+
+**Recommendation:**
+
+- `usage_summary` keeps its meaning: `provider: "openai"` is Codex. API use is asked for by name with a new option, `source: "openai_api"`, and answers with billed cost, the list-price check, tokens and requests by model, project or key. No default changes.
+- `budget_status` gains nothing in the first build. API use has no window or limit to assess.
+- A later step, not part of this sign-off: a "metered spend this month" line for sessions whose policy forbids unapproved metered spend. It is the one figure here a Claude session might act on, so it deserves its own decision.
+
+### D41. Which endpoints
+
+**Recommendation:** the completions usage endpoint and the costs endpoint only. Embeddings, images, audio, web search calls and the rest are left out until some use of them exists; their cost still arrives through D37.
+
+### Tests and release gate
+
+- Fixtures made from the 2026-12-21 responses with every id replaced.
+- On real data, the test day must give 20 requests, 22,780 input tokens (220 uncached, 16,824 cached, 5,736 written), 467 output tokens and 0.03752232 USD, with the list-price check equal to the bill. A second read must change nothing.
+- A check that no stored column holds a user id, an email or a name, and that the key appears in no file or log line.
+- Claude and Codex figures unchanged on a copy of the production database.
+
+### Still to check before building
+
+1. **Do closed buckets change?** Read the 2026-12-21 buckets again on 2026-12-22 and a week later. This sets the replace window of D36 and D37.
+2. **Read-only keys.** Confirm in the OpenAI console whether an admin key can be limited to usage reading. If it can, D39 should require it.
+3. **Codex with an API key.** The no-overlap finding holds for Codex under a ChatGPT sign-in. Codex run with an API key would appear in both sources; the two are never summed (D40), so nothing double-counts, but the docs should say so.
+
+### As built (unreleased)
+
+1. **D36.** Migration `20261221000002_openai_api_usage.sql`, forward-only: the `openai_api` row in `sources`, and the tables `api_usage_buckets` and `api_cost_lines`. New crate `tokenscale-ingest-openai-api`. A read replaces exactly the buckets and days the provider returned, in one transaction, and stores nothing unless every page of both endpoints was read. Bucket length is stored as 3,600 seconds whatever the provider says about the hour still in progress, so a bucket keeps one identity across reads.
+2. **D37.** `PricingFile::bucket_list_price` prices a bucket from `pricing.toml`, with the Fast modifier where one covers the model and day. A test prices the four buckets of the 2026-12-21 usage test and requires 0.03752232 USD, the bill.
+3. **D38.** Nothing in either table can hold a user, an e-mail address or a name; a test reads pages that carry all of them and searches every stored column. Project labels come from `[openai_api] project_labels` in the config file.
+4. **D39.** `tokenscale collect openai-api` reads `OPENAI_ADMIN_KEY` from the environment before it opens anything, exits 2 when it is not set, and passes every provider error through a filter that removes the key. `--days N` (up to 180) reads further back for a first run. It is not a migrating command (D35). Nothing schedules it yet: the timer is outside TokenScale, and `docs/data-sources.md` has an example.
+5. **D39, the key's home.** The maintainer chose the Claude vault. That vault is readable by the service account every Claude session on the Studio holds, so the separation Steward asked for is kept by what the code does, not by the vault: no TokenScale process that a session starts (`mcp`, the hook, `budget`) reads the variable, and the key is limited to reading usage. If the stricter reading is wanted, the item moves to a vault only the timer's service account can read and nothing in TokenScale changes.
+6. **D40.** `usage_summary` takes `source: "openai_api"` and then answers with `billed_cost_usd`, `list_price_check_usd`, their difference, tokens and requests grouped by model, project, key or day, the largest billed line items, and a stale flag when the last read is missing or over 26 hours old. Periods are whole UTC days, 30 by default. `provider`, `project` and `hours` are refused with it. Without `source` nothing changes. `tokenscale budget usage-summary --source openai_api` is the shell form.
+7. **D41.** Completions usage and costs only.
+
+**Tests:** 424 pass (410 before). On a copy of the Studio database: the migration applied with its automatic backup, `collect openai-api` refused before the migration and exited 2 with no key, the report said the data had never been read, and events, limit readings and `quick_check` were unchanged.
+
+**The real-data check (2026-12-22 04:23 UTC, on a copy of the production database):**
+
+- `collect openai-api --days 3` stored 4 usage rows and 20 cost lines: 20 requests, 22,780 input tokens (220 uncached, 16,824 cached, 5,736 written), 467 output tokens, 0.03752232 USD billed. The report gave a list-price check equal to the bill (difference 0). A second read left every row identical. Events were untouched and `quick_check` passed. The copy is deleted.
+- **A finding, and a change made because of it.** That night the endpoints were slow and unreliable for every request shape tried: answers took 35 to 57 seconds, and about half the requests returned HTTP 500 or 504 or did not answer. The first build's 30-second timeout and single attempt could not complete a read. The collector now allows 120 seconds per request and makes up to four attempts (pauses of 3, 10 and 30 seconds) on HTTP 5xx, HTTP 429 or no answer; a refusal (400, 401, 403) is not retried. Transport errors now name their cause. The rule that nothing is stored unless every page was read is unchanged.
+
+**Not done:**
+
+- **Do closed buckets change?** The 2026-12-21 21:00 bucket and the day's cost lines were the same seven hours later (the read above). One more read is due about 2026-12-28; the 48-hour and 7-day replace windows are provisional until then.
+- **The timer on the Studio.** Not installed.
+- **An older binary and the new config section.** A config file with `[openai_api]` is refused by v0.1.35 and earlier, which reject unknown sections. Add the section only after upgrading.
 

@@ -21,6 +21,7 @@
 //! Phase 1 ships the `Event` type and the error type. The factor-model
 //! loader and computations land in Phase 2.
 
+pub mod api_usage;
 pub mod billable;
 pub mod billing;
 pub mod commit;
@@ -33,6 +34,7 @@ pub mod pricing;
 pub mod rate_limit;
 pub mod tool_data;
 
+pub use api_usage::{ApiCostLine, ApiUsageBucket, SOURCE_OPENAI_API};
 pub use billable::BillableMultipliers;
 pub use billing::{
     parse_stripe_csv, BillingCategory, BillingCharge, BillingParseError,
@@ -48,7 +50,7 @@ pub use impact::{
     combine_uncertainty_pct, compute_impact, EnvironmentalImpact, EventTokenCounts,
     FactorsProvenance, ImpactInputs,
 };
-pub use pricing::{ModelPricing, PriceModifier, PricingFile, ProviderPricing, MODIFIER_DIMENSIONS};
+pub use pricing::{BucketPrice, ModelPricing, PriceModifier, PricingFile, ProviderPricing, MODIFIER_DIMENSIONS};
 pub use rate_limit::RateLimitReading;
 pub use tool_data::{FileSnapshot, ToolResult, ToolUse};
 

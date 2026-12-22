@@ -1,0 +1,544 @@
+{
+ "object": "page",
+ "data": [
+  {
+   "object": "bucket",
+   "start_time": 1797724800,
+   "end_time": 1797811200,
+   "start_time_iso": "2026-12-20T00:00:00Z",
+   "end_time_iso": "2026-12-21T00:00:00Z",
+   "results": []
+  },
+  {
+   "object": "bucket",
+   "start_time": 1797811200,
+   "end_time": 1797897600,
+   "start_time_iso": "2026-12-21T00:00:00Z",
+   "end_time_iso": "2026-12-22T00:00:00Z",
+   "results": [
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 0.0
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 0.0
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "fast mode | gpt-6.3-astra, cache writes - 12hr",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 0.0
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 0.0
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "fast mode | gpt-6.3-astra, cache writes",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 0.0
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 0.0
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "fast mode | gpt-6.3-astra, cached input",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 0.000224
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 0.000224
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "fast mode | gpt-6.3-astra, input",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 0.0004
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 0.0004
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "fast mode | gpt-6.3-astra, output",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 0.0
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 0.0
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "fast mode | gpt-6-luna, cache writes - 12hr",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 0.0
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 0.0
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "fast mode | gpt-6-luna, cache writes",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 0.0
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 0.0
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "fast mode | gpt-6-luna, cached input",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 2.8e-06
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 2.8e-06
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "fast mode | gpt-6-luna, input",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 5e-06
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 5e-06
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "fast mode | gpt-6-luna, output",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 0.0
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 0.0
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "gpt-6.3-astra, cache writes - 12hr",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 0.02868
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 0.02868
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "gpt-6.3-astra, cache writes",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 0.0033648
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 0.0033648
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "gpt-6.3-astra, cached input",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 0.000768
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 0.000768
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "gpt-6.3-astra, input",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 0.00344
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 0.00344
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "gpt-6.3-astra, output",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 0.0
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 0.0
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "gpt-6-luna, cache writes - 12hr",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 0.0003585
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 0.0003585
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "gpt-6-luna, cache writes",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 8.412e-05
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 8.412e-05
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "gpt-6-luna, cached input",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 9.6e-06
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 9.6e-06
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "gpt-6-luna, input",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "currency": "usd",
+      "value": 0.0001855
+     },
+     "list_amount": {
+      "currency": "usd",
+      "value": 0.0001855
+     },
+     "api_key_id": null,
+     "api_source": null,
+     "completion_window": null,
+     "line_item": "gpt-6-luna, output",
+     "model": null,
+     "model_family": null,
+     "organization_id": "org-FIXTUREORG00000000000001",
+     "organization_name": "Fixture Organization Name",
+     "project_id": "proj_FIXTURE000000000000001",
+     "project_name": "Fixture Project Name",
+     "quantity": null,
+     "quantity_unit": null,
+     "token_type": null,
+     "user_email": "person@fixture.invalid",
+     "user_id": null
+    }
+   ]
+  }
+ ],
+ "has_more": false,
+ "next_page": null
+}

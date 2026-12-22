@@ -20,7 +20,7 @@ use crate::budget::{
     WindowAssessment, WindowStatus, REGIME_METERED, REGIME_SUBSCRIPTION,
 };
 use crate::source::{
-    BudgetDataSource, ModelRate, RefreshScope, ReportReader, SessionResolution, SourceError,
+    ApiUsage, BudgetDataSource, ModelRate, RefreshScope, ReportReader, SessionResolution, SourceError,
     UsageCell, UsageGrouping, UsageQuery, ALL_PROVIDERS,
 };
 
@@ -111,7 +111,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": TOOL_USAGE_SUMMARY,
             "title": "Usage over a period",
-            "description": "List-price cost and tokens over a recent period, grouped by model, by project, by session, or by provider. Claude usage only unless provider says otherwise. group_by=session with hours answers which sessions drove the last few hours of burn: each row carries the session id, its project directory, its models, and its share of the period's cost. Several sessions can share one project directory, so project grouping cannot answer that.",
+            "description": "List-price cost and tokens over a recent period, grouped by model, by project, by session, or by provider. Claude usage only unless provider says otherwise. source=openai_api is a different report: OpenAI API use with the cost OpenAI billed, which is real money and is never part of the other figures. group_by=session with hours answers which sessions drove the last few hours of burn: each row carries the session id, its project directory, its models, and its share of the period's cost. Several sessions can share one project directory, so project grouping cannot answer that.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -120,6 +120,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "since": since,
                     "group_by": { "type": "string", "enum": ["model", "project", "session", "provider"], "description": "Default model." },
                     "provider": { "type": "string", "enum": ["anthropic", "openai", "all"], "description": "Whose usage to count: anthropic (Claude, the default), openai (Codex), or all. group_by=provider defaults to all." },
+                    "source": { "type": "string", "enum": ["openai_api"], "description": "Report OpenAI API use instead: billed cost, a list-price check, tokens and requests, in whole UTC days (default 30). With it group_by is model, project, key or day, and provider, project and hours are not accepted." },
                     "project": { "type": "string", "description": "Only this project (its working directory path, as shown by group_by=project)." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": MAX_SUMMARY_LIMIT, "description": "Rows to return before the rest are rolled into one. Default 10." }
                 },
@@ -1047,12 +1048,224 @@ enum SummaryGrouping {
     Provider,
 }
 
+/// Source name of OpenAI's organization usage and costs, as the
+/// `source` argument and in the store.
+const SOURCE_OPENAI_API: &str = tokenscale_core::SOURCE_OPENAI_API;
+
+/// Days an API usage report covers when none is given. Longer than the
+/// subscription default because billed cost is read by the month.
+const DEFAULT_API_SUMMARY_DAYS: i64 = 30;
+
+/// A last successful read older than this makes the API report stale.
+/// The collect command is meant to run on a timer of an hour or so.
+const API_STALE_AFTER_HOURS: i64 = 26;
+
+/// Dollar amounts of API use are small; keep six decimals.
+fn micro_usd(value: f64) -> f64 {
+    // Adding zero turns a negative zero into a plain one.
+    (value * 1_000_000.0).round() / 1_000_000.0 + 0.0
+}
+
+#[derive(Default)]
+struct ApiGroup {
+    requests: u64,
+    input_uncached_tokens: u64,
+    input_cached_tokens: u64,
+    cache_write_tokens: u64,
+    output_tokens: u64,
+    list_price_usd: f64,
+}
+
+/// `usage_summary` with `source: "openai_api"` (D40): API use from the
+/// stored buckets and the cost OpenAI billed. A report of its own; no
+/// figure in it is added to Claude's or Codex's.
+#[allow(clippy::too_many_lines)] // One response, assembled top to bottom.
+async fn api_usage_summary<S: BudgetDataSource>(
+    source: &S,
+    context: &ToolContext,
+    arguments: &Map<String, Value>,
+) -> Result<Value, ToolError> {
+    for refused in ["provider", "project", "hours"] {
+        if arguments.get(refused).is_some_and(|value| !value.is_null()) {
+            return Err(ToolError::InvalidArgument(format!(
+                "{refused} is not accepted with source. API use is reported in whole UTC days: give days or since."
+            )));
+        }
+    }
+    let Some(period) = period_argument(arguments, context.now, Some(DEFAULT_API_SUMMARY_DAYS))? else {
+        unreachable!("a default period was supplied");
+    };
+    let limit = optional_integer(arguments, "limit", 1, MAX_SUMMARY_LIMIT)?
+        .unwrap_or(DEFAULT_SUMMARY_LIMIT);
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let group_by = optional_string(arguments, "group_by")?.unwrap_or_else(|| "model".to_owned());
+    if !["model", "project", "key", "day"].contains(&group_by.as_str()) {
+        return Err(ToolError::InvalidArgument(format!(
+            "with source, group_by must be \"model\", \"project\", \"key\", or \"day\", not {group_by:?}"
+        )));
+    }
+    // Cost is billed by UTC day, so the period starts on a day boundary.
+    let from = period
+        .from
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .map_or(period.from, |midnight| midnight.and_utc());
+
+    let ApiUsage {
+        last_collected_at,
+        buckets,
+        cost_lines,
+        project_labels,
+    } = source.api_usage(SOURCE_OPENAI_API, from).await?;
+
+    let mut total = ApiGroup::default();
+    let mut groups: BTreeMap<String, ApiGroup> = BTreeMap::new();
+    let mut requests_unpriced = 0u64;
+    let mut requests_fast_unsourced = 0u64;
+    for priced in &buckets {
+        let bucket = &priced.bucket;
+        let key = match group_by.as_str() {
+            "project" => match project_labels.get(&bucket.project_id) {
+                Some(label) => format!("{label} ({})", bucket.project_id),
+                None if bucket.project_id.is_empty() => "(no project)".to_owned(),
+                None => bucket.project_id.clone(),
+            },
+            "key" if bucket.api_key_id.is_empty() => "(no key)".to_owned(),
+            "key" => bucket.api_key_id.clone(),
+            "day" => bucket.bucket_start.format("%Y-%m-%d").to_string(),
+            _ if bucket.model.is_empty() => "(no model)".to_owned(),
+            _ => bucket.model.clone(),
+        };
+        if priced.list_price_usd.is_none() {
+            requests_unpriced += bucket.requests;
+        }
+        if priced.fast_unsourced {
+            requests_fast_unsourced += bucket.requests;
+        }
+        for group in [&mut total, groups.entry(key).or_default()] {
+            group.requests += bucket.requests;
+            group.input_uncached_tokens += bucket.input_uncached_tokens;
+            group.input_cached_tokens += bucket.input_cached_tokens;
+            group.cache_write_tokens += bucket.cache_write_30m_tokens + bucket.cache_write_12h_tokens;
+            group.output_tokens += bucket.output_tokens;
+            group.list_price_usd += priced.list_price_usd.unwrap_or(0.0);
+        }
+    }
+    let group_json = |group: &ApiGroup| {
+        json!({
+            "requests": group.requests,
+            "input_uncached_tokens": group.input_uncached_tokens,
+            "input_cached_tokens": group.input_cached_tokens,
+            "cache_write_tokens": group.cache_write_tokens,
+            "output_tokens": group.output_tokens,
+            "list_price_usd": micro_usd(group.list_price_usd),
+        })
+    };
+    let mut ranked: Vec<(String, ApiGroup)> = groups.into_iter().collect();
+    if group_by == "day" {
+        ranked.sort_by(|left, right| right.0.cmp(&left.0));
+    } else {
+        ranked.sort_by(|left, right| {
+            right
+                .1
+                .list_price_usd
+                .total_cmp(&left.1.list_price_usd)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+    }
+    let more = ranked.len().saturating_sub(limit);
+    let rows: Vec<Value> = ranked
+        .iter()
+        .take(limit)
+        .map(|(key, group)| {
+            let mut row = group_json(group);
+            row[group_by.as_str()] = json!(key);
+            row
+        })
+        .collect();
+
+    let billed: f64 = cost_lines.iter().map(|line| line.amount_usd).sum();
+    let mut by_item: BTreeMap<&str, f64> = BTreeMap::new();
+    for line in &cost_lines {
+        *by_item.entry(line.line_item.as_str()).or_default() += line.amount_usd;
+    }
+    let mut items: Vec<(&str, f64)> = by_item.into_iter().filter(|(_, amount)| *amount != 0.0).collect();
+    items.sort_by(|left, right| right.1.total_cmp(&left.1).then_with(|| left.0.cmp(right.0)));
+    let line_items: Vec<Value> = items
+        .iter()
+        .take(limit)
+        .map(|(item, amount)| json!({ "line_item": item, "billed_usd": micro_usd(*amount) }))
+        .collect();
+
+    let age_hours = last_collected_at.map(|at| (context.now - at).num_hours());
+    let stale = age_hours.is_none_or(|hours| hours > API_STALE_AFTER_HOURS);
+    let difference = total.list_price_usd - billed;
+    let mut notes = vec![
+        "billed_cost_usd is what OpenAI charged for API use: real money. It is not part of any Claude or Codex figure, which are list-price estimates of subscription use. Do not add them together.".to_owned(),
+    ];
+    match last_collected_at {
+        None => notes.push(
+            "OpenAI's usage has never been read on this machine, so there is nothing to report. It is read by `tokenscale collect openai-api`, run with the admin key in its environment; this connector never holds that key.".to_owned(),
+        ),
+        Some(at) if stale => notes.push(format!(
+            "Last read {} ({} hours ago). Usage and cost since then are missing.",
+            at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            age_hours.unwrap_or(0)
+        )),
+        Some(_) => notes.push(
+            "The newest hours and the current day can still grow at OpenAI; each read replaces them.".to_owned(),
+        ),
+    }
+    if requests_unpriced > 0 {
+        notes.push(format!(
+            "{requests_unpriced} request(s) are on a model with no list price on record, so list_price_check_usd leaves them out and will read low."
+        ));
+    }
+    if requests_fast_unsourced > 0 {
+        notes.push(format!(
+            "{requests_fast_unsourced} Fast-mode request(s) have no Fast price on record for their model and day and are priced at Standard in list_price_check_usd."
+        ));
+    }
+    // Beyond rounding: a cent, or two percent of the bill if that is more.
+    if difference.abs() > (billed.abs() * 0.02).max(0.01) {
+        notes.push(format!(
+            "The list-price check differs from the bill by {difference:+.4} USD. Usual causes: a price changed, a discount or a surcharge the usage data cannot show (long context), a usage type other than completions, or the two reads cover different hours."
+        ));
+    }
+
+    Ok(json!({
+        "source": SOURCE_OPENAI_API,
+        "provider": PROVIDER_OPENAI,
+        "period": { "from": from.to_rfc3339_opts(chrono::SecondsFormat::Secs, true), "requested": period.label },
+        "as_of": last_collected_at.map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        "stale": stale,
+        "billed_cost_usd": micro_usd(billed),
+        "list_price_check_usd": micro_usd(total.list_price_usd),
+        "check_minus_billed_usd": micro_usd(difference),
+        "totals": group_json(&total),
+        "group_by": group_by,
+        "groups": rows,
+        "groups_more": more,
+        "billed_line_items": line_items,
+        "notes": notes,
+    }))
+}
+
 #[allow(clippy::too_many_lines)] // One response, assembled top to bottom.
 async fn usage_summary<S: BudgetDataSource>(
     source: &S,
     context: &ToolContext,
     arguments: &Map<String, Value>,
 ) -> Result<Value, ToolError> {
+    match optional_string(arguments, "source")?.as_deref() {
+        None => {}
+        Some(SOURCE_OPENAI_API) => return api_usage_summary(source, context, arguments).await,
+        Some(other) => {
+            return Err(ToolError::InvalidArgument(format!(
+                "source must be \"openai_api\", not {other:?}. Leave it out for Claude and Codex usage."
+            )))
+        }
+    }
     let Some(period) = period_argument(arguments, context.now, Some(DEFAULT_SUMMARY_DAYS))? else {
         unreachable!("a default period was supplied");
     };
@@ -1477,6 +1690,8 @@ pub(crate) mod test_support {
         pub provider_readings: Vec<(String, RateLimitReading)>,
         /// The provider each usage query asked for, in call order.
         pub providers_asked: std::cell::RefCell<Vec<Option<String>>>,
+        /// Stored API usage, returned for any source name.
+        pub api: ApiUsage,
     }
 
     /// History key: the window name, with `:scope` when scoped.
@@ -1485,6 +1700,10 @@ pub(crate) mod test_support {
     }
 
     impl BudgetDataSource for FakeSource {
+        async fn api_usage(&self, _source: &str, _from: DateTime<Utc>) -> crate::source::SourceResult<ApiUsage> {
+            Ok(self.api.clone())
+        }
+
         async fn refresh(&self, _scope: RefreshScope) -> Freshness {
             Freshness {
                 as_of: self.now.unwrap_or_else(Utc::now),
@@ -1801,6 +2020,156 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, ToolError::InvalidArgument(_)));
+    }
+
+    /// D40. API use is a report of its own: billed cost and the
+    /// list-price check from the stored buckets, never mixed into the
+    /// default answer, and stale when it was never or not recently read.
+    #[tokio::test]
+    async fn api_use_is_reported_apart_with_billed_cost_and_a_check() {
+        use crate::source::PricedBucket;
+        use tokenscale_core::{ApiCostLine, ApiUsageBucket};
+        let hour = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 5, 9, 0, 0).unwrap();
+        let bucket = |model: &str, tier: &str, requests, output, price: Option<f64>| PricedBucket {
+            bucket: ApiUsageBucket {
+                bucket_start: hour,
+                bucket_seconds: 3600,
+                project_id: "proj_a".to_owned(),
+                api_key_id: "key_a".to_owned(),
+                model: model.to_owned(),
+                service_tier: tier.to_owned(),
+                is_batch: false,
+                requests,
+                input_uncached_tokens: 96,
+                input_cached_tokens: 8412,
+                cache_write_30m_tokens: 2868,
+                cache_write_12h_tokens: 0,
+                output_tokens: output,
+            },
+            list_price_usd: price,
+            fast_unsourced: false,
+        };
+        let line = |item: &str, amount: f64| ApiCostLine {
+            day: hour.date_naive(),
+            project_id: "proj_a".to_owned(),
+            line_item: item.to_owned(),
+            amount_usd: amount,
+            list_amount_usd: Some(amount),
+        };
+        let source = FakeSource {
+            cells: vec![(None, cell("claude-opus-5-5", "/p", false, false, 2.0))],
+            now: Some(now()),
+            api: ApiUsage {
+                last_collected_at: Some(now() - Duration::minutes(30)),
+                buckets: vec![
+                    bucket("gpt-6.3-astra", "default", 9, 86, Some(0.036_252_8)),
+                    bucket("gpt-6-luna", "default", 9, 371, Some(0.000_637_72)),
+                ],
+                cost_lines: vec![line("gpt-6.3-astra, output", 0.036_252_8), line("gpt-6-luna, output", 0.000_637_72)],
+                project_labels: [("proj_a".to_owned(), "Usage test".to_owned())].into(),
+            },
+            ..FakeSource::default()
+        };
+        let api = |arguments: Value| {
+            let source = &source;
+            async move { call_tool(source, &context(), TOOL_USAGE_SUMMARY, &arguments).await }
+        };
+
+        let report = api(json!({ "source": "openai_api" })).await.unwrap();
+        assert_eq!(report["source"], "openai_api");
+        assert_eq!(report["stale"], false);
+        assert_eq!(report["billed_cost_usd"], 0.036_891);
+        assert_eq!(report["list_price_check_usd"], 0.036_891);
+        assert_eq!(report["check_minus_billed_usd"], 0.0);
+        assert_eq!(report["totals"]["requests"], 18);
+        assert_eq!(report["totals"]["cache_write_tokens"], 5736);
+        assert_eq!(report["groups"][0]["model"], "gpt-6.3-astra");
+        assert_eq!(report["billed_line_items"][0]["line_item"], "gpt-6.3-astra, output");
+        assert!(report["notes"][0].as_str().unwrap().contains("Do not add them together"));
+        assert_eq!(report["notes"].as_array().unwrap().len(), 2, "no difference note: {report}");
+
+        let by_project = api(json!({ "source": "openai_api", "group_by": "project" })).await.unwrap();
+        assert_eq!(by_project["groups"][0]["project"], "Usage test (proj_a)");
+        assert_eq!(by_project["groups"][0]["requests"], 18);
+        let by_day = api(json!({ "source": "openai_api", "group_by": "day" })).await.unwrap();
+        assert_eq!(by_day["groups"][0]["day"], "2026-12-05");
+
+        // The default answer is untouched by API use.
+        let default = api(json!({})).await.unwrap();
+        assert_eq!(default["provider"], "anthropic");
+        assert!(default.get("billed_cost_usd").is_none());
+        assert!(!default.to_string().contains("gpt-6"));
+
+        for bad in [
+            json!({ "source": "openai_api", "group_by": "session" }),
+            json!({ "source": "openai_api", "hours": 6 }),
+            json!({ "source": "openai_api", "provider": "openai" }),
+            json!({ "source": "anthropic_api" }),
+        ] {
+            assert!(matches!(api(bad.clone()).await, Err(ToolError::InvalidArgument(_))), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn api_use_never_read_or_long_unread_is_stale_and_differences_are_noted() {
+        use crate::source::PricedBucket;
+        use tokenscale_core::{ApiCostLine, ApiUsageBucket};
+        let never = FakeSource {
+            now: Some(now()),
+            ..FakeSource::default()
+        };
+        let report = call_tool(&never, &context(), TOOL_USAGE_SUMMARY, &json!({ "source": "openai_api" }))
+            .await
+            .unwrap();
+        assert_eq!(report["stale"], true);
+        assert!(report["as_of"].is_null());
+        assert!(report["notes"][1].as_str().unwrap().contains("tokenscale collect openai-api"));
+
+        let hour = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 4, 9, 0, 0).unwrap();
+        let old = FakeSource {
+            now: Some(now()),
+            api: ApiUsage {
+                last_collected_at: Some(now() - Duration::hours(40)),
+                buckets: vec![PricedBucket {
+                    bucket: ApiUsageBucket {
+                        bucket_start: hour,
+                        bucket_seconds: 3600,
+                        project_id: String::new(),
+                        api_key_id: String::new(),
+                        model: "gpt-6.1-terra".to_owned(),
+                        service_tier: "fast-tier".to_owned(),
+                        is_batch: false,
+                        requests: 3,
+                        input_uncached_tokens: 10,
+                        input_cached_tokens: 0,
+                        cache_write_30m_tokens: 0,
+                        cache_write_12h_tokens: 0,
+                        output_tokens: 5,
+                    },
+                    list_price_usd: None,
+                    fast_unsourced: false,
+                }],
+                cost_lines: vec![ApiCostLine {
+                    day: hour.date_naive(),
+                    project_id: String::new(),
+                    line_item: "gpt-6.1-terra, input".to_owned(),
+                    amount_usd: 4.0,
+                    list_amount_usd: None,
+                }],
+                project_labels: BTreeMap::new(),
+            },
+            ..FakeSource::default()
+        };
+        let report = call_tool(&old, &context(), TOOL_USAGE_SUMMARY, &json!({ "source": "openai_api" }))
+            .await
+            .unwrap();
+        assert_eq!(report["stale"], true);
+        assert_eq!(report["billed_cost_usd"], 4.0);
+        assert_eq!(report["list_price_check_usd"], 0.0);
+        let notes = report["notes"].to_string();
+        assert!(notes.contains("40 hours ago"), "{notes}");
+        assert!(notes.contains("3 request(s) are on a model with no list price"), "{notes}");
+        assert!(notes.contains("differs from the bill by -4.0000 USD"), "{notes}");
     }
 
     #[tokio::test]

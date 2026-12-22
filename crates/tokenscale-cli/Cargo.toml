@@ -34,6 +34,7 @@ whoami.workspace             = true
 
 tokenscale-core.workspace      = true
 tokenscale-ingest-cc.workspace = true
+tokenscale-ingest-openai-api.workspace = true
 tokenscale-ingest-codex.workspace = true
 tokenscale-store.workspace     = true
 tokenscale-server.workspace    = true

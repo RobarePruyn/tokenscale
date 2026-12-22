@@ -29,6 +29,29 @@ impl SourceError {
 
 pub type SourceResult<T> = std::result::Result<T, SourceError>;
 
+/// One usage bucket from a provider's organization API with its list
+/// price, when the model has one on the bucket's day.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PricedBucket {
+    pub bucket: tokenscale_core::ApiUsageBucket,
+    pub list_price_usd: Option<f64>,
+    /// Fast mode with no fast price on record: priced at Standard.
+    pub fast_unsourced: bool,
+}
+
+/// API use as the provider's organization endpoints report it: bucket
+/// totals, and the cost the provider billed. Never part of the usage
+/// cells, which are list-price estimates of subscription use.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ApiUsage {
+    /// When the endpoints were last read successfully. `None`: never.
+    pub last_collected_at: Option<DateTime<Utc>>,
+    pub buckets: Vec<PricedBucket>,
+    pub cost_lines: Vec<tokenscale_core::ApiCostLine>,
+    /// The operator's own names for projects, by project id.
+    pub project_labels: std::collections::BTreeMap<String, String>,
+}
+
 /// How current the source's data is after a refresh attempt.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Freshness {
@@ -264,6 +287,13 @@ pub trait BudgetDataSource {
         _since: DateTime<Utc>,
     ) -> SourceResult<Vec<WindowPoint>> {
         Ok(Vec::new())
+    }
+
+    /// Stored API usage and billed cost of `source` (for example
+    /// `openai_api`) from `from` on. This reads what a separate collect
+    /// command stored; a budget source never holds the provider's key.
+    async fn api_usage(&self, _source: &str, _from: DateTime<Utc>) -> SourceResult<ApiUsage> {
+        Ok(ApiUsage::default())
     }
 
     /// The state of the usage report reader, or `None` when this source

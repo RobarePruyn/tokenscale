@@ -2250,6 +2250,7 @@ dependencies = [
  "tokenscale-core",
  "tokenscale-ingest-cc",
  "tokenscale-ingest-codex",
+ "tokenscale-ingest-openai-api",
  "tokenscale-server",
  "tokenscale-store",
  "tokio",
@@ -2330,6 +2331,22 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tempfile",
+ "thiserror",
+ "tokenscale-core",
+ "tokenscale-store",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "tokenscale-ingest-openai-api"
+version = "0.1.35"
+dependencies = [
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sqlx",
  "thiserror",
  "tokenscale-core",
  "tokenscale-store",

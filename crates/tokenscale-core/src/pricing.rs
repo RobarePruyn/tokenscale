@@ -330,6 +330,15 @@ pub struct ModelPricing {
     pub notes: Option<String>,
 }
 
+/// The list price of one [`crate::api_usage::ApiUsageBucket`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BucketPrice {
+    pub usd: f64,
+    /// The bucket is Fast mode and no fast modifier covers its model and
+    /// day, so `usd` is the Standard price.
+    pub fast_unsourced: bool,
+}
+
 impl PricingFile {
     /// Parse and validate a pricing TOML file from disk.
     pub fn load_from_path(path: &Path) -> Result<Self> {
@@ -450,6 +459,63 @@ impl PricingFile {
         rows.iter()
             .rev()
             .find(|p| p.valid_from.as_str() <= as_of_date)
+    }
+
+    /// List price in USD of one usage bucket from a provider's
+    /// organization API, or `None` when the model has no price on the
+    /// bucket's day. Fast-mode buckets take the provider's fast modifier
+    /// for that model and day when one exists; without one they are
+    /// priced at Standard and `fast_unsourced` is set.
+    ///
+    /// The 30-minute cache-write lifetime uses the `5m` multiplier
+    /// column and the 12-hour one the `1h` column, as the OpenAI rows
+    /// define them.
+    #[must_use]
+    pub fn bucket_list_price(
+        &self,
+        provider: &str,
+        bucket: &crate::api_usage::ApiUsageBucket,
+    ) -> Option<BucketPrice> {
+        let day = bucket.bucket_start.format("%Y-%m-%d").to_string();
+        let row = self.lookup(provider, &bucket.model, &day)?;
+        let canonical = self.canonical_model(provider, &bucket.model);
+        let modifier = bucket.is_fast().then(|| {
+            self.providers.get(provider).and_then(|pricing| {
+                pricing
+                    .modifiers
+                    .iter()
+                    .filter(|modifier| {
+                        modifier.model == canonical
+                            && modifier.dimension == "speed"
+                            && modifier.value == "fast"
+                            && modifier.valid_from.as_str() <= day.as_str()
+                    })
+                    .max_by(|left, right| left.valid_from.cmp(&right.valid_from))
+            })
+        });
+        let (input_mult, output_mult, cache_read_mult, cache_write_mult) = match modifier {
+            Some(Some(m)) => (m.input_mult, m.output_mult, m.cache_read_mult, m.cache_write_mult),
+            _ => (1.0, 1.0, 1.0, 1.0),
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let tokens = |count: u64| count as f64;
+        let input = row.input_usd_per_mtok;
+        let usd = (tokens(bucket.input_uncached_tokens) * input * input_mult
+            + tokens(bucket.input_cached_tokens) * row.cache_read_usd_per_mtok * cache_read_mult
+            + tokens(bucket.cache_write_30m_tokens)
+                * input
+                * row.cache_write_5m_multiplier
+                * cache_write_mult
+            + tokens(bucket.cache_write_12h_tokens)
+                * input
+                * row.cache_write_1h_multiplier
+                * cache_write_mult
+            + tokens(bucket.output_tokens) * row.output_usd_per_mtok * output_mult)
+            / 1_000_000.0;
+        Some(BucketPrice {
+            usd,
+            fast_unsourced: matches!(modifier, Some(None)),
+        })
     }
 
     /// Count of `pricing_modifiers` rows the file expands to.
@@ -1068,6 +1134,58 @@ valid_from_source = "launch post, 2026-05-28"
         assert!(!file.has_seed_markers());
     }
 
+
+    /// The 2026-12-21 usage test: the buckets OpenAI's usage endpoint
+    /// returned, priced from the shipped file, equal the bill to the
+    /// last digit (0.03752232 USD).
+    #[test]
+    fn api_buckets_of_the_usage_test_price_to_the_bill() {
+        use crate::api_usage::ApiUsageBucket;
+        use chrono::TimeZone;
+        let file = PricingFile::embedded_default().unwrap();
+        let at = chrono::Utc.with_ymd_and_hms(2026, 12, 21, 21, 0, 0).unwrap();
+        let bucket = |model: &str, tier: &str, uncached, cached, write_30m, output| ApiUsageBucket {
+            bucket_start: at,
+            bucket_seconds: 3600,
+            project_id: "proj_test".to_owned(),
+            api_key_id: "key_test".to_owned(),
+            model: model.to_owned(),
+            service_tier: tier.to_owned(),
+            is_batch: false,
+            requests: 1,
+            input_uncached_tokens: uncached,
+            input_cached_tokens: cached,
+            cache_write_30m_tokens: write_30m,
+            cache_write_12h_tokens: 0,
+            output_tokens: output,
+        };
+        let buckets = [
+            bucket("gpt-6.3-astra", "default", 96, 8412, 2868, 86),
+            bucket("gpt-6.3-astra", "fast-tier", 14, 0, 0, 5),
+            bucket("gpt-6-luna", "default", 96, 8412, 2868, 371),
+            bucket("gpt-6-luna", "fast-tier", 14, 0, 0, 5),
+        ];
+        assert_eq!(buckets[0].input_tokens_total(), 11_376);
+        let mut total = 0.0;
+        for bucket in &buckets {
+            let price = file.bucket_list_price("openai", bucket).expect("priced");
+            assert!(!price.fast_unsourced, "{bucket:?}");
+            total += price.usd;
+        }
+        assert!((total - 0.037_522_32).abs() < 1e-12, "total={total}");
+
+        // The day before the fast rows begin: Standard price, flagged.
+        let mut earlier = buckets[1].clone();
+        earlier.bucket_start = chrono::Utc.with_ymd_and_hms(2026, 12, 20, 21, 0, 0).unwrap();
+        let price = file.bucket_list_price("openai", &earlier).unwrap();
+        assert!(price.fast_unsourced);
+        assert!((price.usd - (14.0 * 8.0 + 5.0 * 40.0) / 1e6).abs() < 1e-12);
+
+        // A model with no price row is not priced at all.
+        let mut unknown = buckets[0].clone();
+        unknown.model = "gpt-6.1-terra".to_owned();
+        assert!(file.bucket_list_price("openai", &unknown).is_none());
+    }
 
     #[test]
     fn embedded_openai_block_is_sourced_and_priced() {

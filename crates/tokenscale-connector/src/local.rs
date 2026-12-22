@@ -28,6 +28,7 @@ use tokenscale_ingest_cc::statusline::{
 use tokenscale_core::rate_limit::PROVIDER_OPENAI;
 use tokenscale_ingest_codex::run_codex_scan;
 use tokenscale_store::{
+    api_cost_lines_since, api_last_collected_at, api_usage_buckets_since,
     latest_provider_rate_limit_readings, latest_rate_limit_readings, most_recent_scan_at,
     provider_rate_limit_history, rate_limit_history, session_latest_request, session_project_rows,
     usage_cost_rows, Database, UsageFilter, UsageGroupBy,
@@ -37,8 +38,8 @@ use tracing::warn;
 
 use crate::budget::WindowPoint;
 use crate::source::{
-    BudgetDataSource, Freshness, InferredSession, LatestRequest, ModelRate, RateCard,
-    RefreshScope, ReportReader, SessionProject, SessionReport, SourceError, SourceResult,
+    ApiUsage, BudgetDataSource, Freshness, InferredSession, LatestRequest, ModelRate, PricedBucket,
+    RateCard, RefreshScope, ReportReader, SessionProject, SessionReport, SourceError, SourceResult,
     UsageCell, UsageGrouping, UsageQuery, ALL_PROVIDERS,
 };
 
@@ -93,6 +94,8 @@ pub struct LocalSourceSettings {
     pub codex_roots: Vec<PathBuf>,
     /// This machine's name, recorded on the Codex limit readings.
     pub host: String,
+    /// The operator's names for API projects, by project id.
+    pub api_project_labels: std::collections::BTreeMap<String, String>,
 }
 
 /// The local database and spool, as a budget data source.
@@ -336,6 +339,33 @@ impl BudgetDataSource for LocalSource {
         latest_provider_rate_limit_readings(&self.database, provider)
             .await
             .map_err(SourceError::from_display)
+    }
+
+    async fn api_usage(&self, source: &str, from: DateTime<Utc>) -> SourceResult<ApiUsage> {
+        let provider = tokenscale_core::rate_limit::PROVIDER_OPENAI;
+        let buckets = api_usage_buckets_since(&self.database, source, from)
+            .await
+            .map_err(SourceError::from_display)?
+            .into_iter()
+            .map(|bucket| {
+                let price = self.pricing.bucket_list_price(provider, &bucket);
+                PricedBucket {
+                    list_price_usd: price.map(|price| price.usd),
+                    fast_unsourced: price.is_some_and(|price| price.fast_unsourced),
+                    bucket,
+                }
+            })
+            .collect();
+        Ok(ApiUsage {
+            last_collected_at: api_last_collected_at(&self.database, source)
+                .await
+                .map_err(SourceError::from_display)?,
+            buckets,
+            cost_lines: api_cost_lines_since(&self.database, source, from.date_naive())
+                .await
+                .map_err(SourceError::from_display)?,
+            project_labels: self.settings.api_project_labels.clone(),
+        })
     }
 
     async fn provider_window_history(

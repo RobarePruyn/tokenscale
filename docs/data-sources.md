@@ -13,6 +13,7 @@
 | `claude_code`  | anthropic  | Claude Code (local JSONL)     | 1     | In progress    |
 | `admin_api`    | anthropic  | Anthropic Admin API           | 2     | Not yet wired  |
 | `codex`        | openai     | Codex (local session files)   | v0.1.33 | Live         |
+| `openai_api`   | openai     | OpenAI API (organization usage and costs) | unreleased | Built; bucket totals, not events (section 1c) |
 
 Each further provider is a new row in `sources` and a new crate under `crates/`. Every cost path joins prices on `sources.provider`, so no query changes for a new provider. OpenAI's organization usage and cost endpoints are planned as source `openai_api` (D32 of `roadmap-openai-codex-source.md`).
 
@@ -81,6 +82,32 @@ These get resolved by inspecting a real `~/.claude/projects/.../*.jsonl` file be
 **Other machines.** List a synced copy of another machine's `~/.codex/sessions` in `codex_roots`. The copy carries whole session files, prompts included, between the machines; TokenScale itself stores only the numbers.
 
 ---
+
+## 1c. OpenAI API usage and cost
+
+**Source kind:** `openai_api`, provider `openai`. Decisions D36 to D41 in `roadmap-openai-codex-source.md`.
+
+**Read by:** `tokenscale collect openai-api`, and nothing else. `serve`, `scan`, the MCP server and the hook never call OpenAI.
+
+**Endpoints:** `GET /v1/organization/usage/completions` (hourly buckets, grouped by project, key, model, service tier and batch flag) and `GET /v1/organization/costs` (daily buckets, grouped by project and line item). Both need an organization admin key; one limited to reading usage is enough and is what should be used.
+
+**The key.** Read from the environment variable `OPENAI_ADMIN_KEY` when the command starts. There is no config setting and no argument for it, and it is not written to the database, a file or a log. Supply it from a password manager at the moment the command runs. With 1Password and a template file holding `OPENAI_ADMIN_KEY=op://<vault>/<item>/credential`:
+
+```
+op-env --strict --tpl ~/.config/tokenscale/openai-admin.tpl -- tokenscale collect openai-api
+```
+
+Run that hourly from a launchd agent or a systemd timer of your own. With no key the command exits 2 and touches nothing. A request that OpenAI fails (HTTP 5xx or 429) or does not answer within 120 seconds is tried up to four times; if a page still cannot be read the command exits 1 and stores nothing, and the next run covers the same hours. A first run can reach back with `--days 90` (up to 180).
+
+**What is stored.** `api_usage_buckets`: one row per hour and group, with the request count and five token counts that never overlap (uncached input, cached input, 30-minute cache writes, 12-hour cache writes, output). OpenAI's `input_tokens` is the sum of the first four. Reasoning tokens are inside output and not reported apart. `api_cost_lines`: one row per UTC day, project and line item, with the amount billed and the list amount.
+
+**Totals, not requests.** These are bucket totals that OpenAI may still be adding to, so each read replaces the last 48 hours of usage and 7 days of cost. They are not `events` and do not appear in any per-request view, in the dashboard, or in energy figures (no factor exists for the GPT-6 models).
+
+**Not stored:** user ids, e-mail addresses, and the organization's and projects' names, which the endpoints return. A project can be given a label of your own in `[openai_api] project_labels`.
+
+**Not in this data:** Codex under a ChatGPT sign-in (section 1b covers it), and requests OpenAI refused. Usage types other than completions (embeddings, images, audio, tool calls) have no token rows; their cost is still in `api_cost_lines`.
+
+**Reported by:** `usage_summary` with `source: "openai_api"`, or `tokenscale budget usage-summary --source openai_api`. The billed cost is real money and is kept apart from every other figure in TokenScale, which is a list-price estimate.
 
 ## 2. Anthropic Admin API _(Phase 2)_
 

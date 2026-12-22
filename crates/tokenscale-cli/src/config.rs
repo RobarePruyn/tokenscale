@@ -49,6 +49,19 @@ pub struct Config {
     pub factors: FactorsConfig,
     pub budget: BudgetConfig,
     pub collector: CollectorConfig,
+    pub openai_api: OpenAiApiConfig,
+}
+
+/// OpenAI API usage (`tokenscale collect openai-api`). The admin key is
+/// deliberately not a setting: it is read from the environment variable
+/// `OPENAI_ADMIN_KEY` and from nowhere else.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpenAiApiConfig {
+    /// Your own names for API projects, by project id, shown in
+    /// `usage_summary` with `source = "openai_api"`. OpenAI's project
+    /// names are not stored.
+    pub project_labels: std::collections::BTreeMap<String, String>,
 }
 
 /// Usage report collector settings (v0.1.30). The collector runs

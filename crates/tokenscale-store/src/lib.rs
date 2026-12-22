@@ -16,6 +16,7 @@
 //! documented in `docs/decisions.md`. The graduation to query! macros is a
 //! follow-up commit once the schema stabilizes.
 
+mod api_usage;
 mod audit;
 mod billing;
 mod budget_queries;
@@ -39,6 +40,10 @@ mod sessions_query;
 mod subscriptions;
 mod tool_data;
 
+pub use api_usage::{
+    api_cost_lines_since, api_last_collected_at, api_usage_buckets_since, record_api_collected,
+    replace_api_cost_lines, replace_api_usage_buckets,
+};
 pub use audit::{audit_pricing_launch_dates, PricingLaunchDateAuditRow};
 pub use billing::{
     delete_billing_charges_by_source, insert_billing_charges, list_billing_charges_in_window,
@@ -240,7 +245,12 @@ mod tests {
         let kinds = list_source_kinds(&database).await?;
         assert_eq!(
             kinds,
-            vec!["admin_api".to_owned(), "claude_code".to_owned(), "codex".to_owned()]
+            vec![
+                "admin_api".to_owned(),
+                "claude_code".to_owned(),
+                "codex".to_owned(),
+                "openai_api".to_owned()
+            ]
         );
         Ok(())
     }

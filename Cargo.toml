@@ -12,6 +12,7 @@ members = [
     "crates/tokenscale-ingest-cc",
     "crates/tokenscale-ingest-codex",
     "crates/tokenscale-ingest-api",
+    "crates/tokenscale-ingest-openai-api",
     "crates/tokenscale-store",
     "crates/tokenscale-server",
     "crates/tokenscale-connector",
@@ -108,6 +109,7 @@ tokenscale-core       = { path = "crates/tokenscale-core",       version = "0.1.
 tokenscale-ingest-cc  = { path = "crates/tokenscale-ingest-cc",  version = "0.1.0" }
 tokenscale-ingest-codex = { path = "crates/tokenscale-ingest-codex", version = "0.1.0" }
 tokenscale-ingest-api = { path = "crates/tokenscale-ingest-api", version = "0.1.0" }
+tokenscale-ingest-openai-api = { path = "crates/tokenscale-ingest-openai-api", version = "0.1.0" }
 tokenscale-store      = { path = "crates/tokenscale-store",      version = "0.1.0" }
 tokenscale-server     = { path = "crates/tokenscale-server",     version = "0.1.0" }
 tokenscale-connector  = { path = "crates/tokenscale-connector",  version = "0.1.0" }
