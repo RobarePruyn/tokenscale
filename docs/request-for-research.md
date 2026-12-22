@@ -254,6 +254,18 @@ The hard trigger above ("must land before the next Anthropic price change") is d
 
 ---
 
+### Bands for same-price successors (Opus 5.6, Sonnet 5.6)
+
+**Status**: Open, raised 2026-12-22 by the Opus 5.6 and Sonnet 5.6 additions (`docs/roadmap-model-additions-5-6.md`, D3).
+
+**Question**: When a model launches at its predecessor's price with no compute statement, its row is held flat and keeps the predecessor's uncertainty band. Opus 5.6 now stands two proxy steps from Opus 5, and Sonnet 5.6 two from Sonnet 5, with no measurement anywhere in the 5 generation. Should each further proxy step widen the band, and by how much?
+
+**Why it matters**: A band that does not grow with distance from the last anchor understates what we do not know. A rule that widens it without evidence is arbitrary in the other direction.
+
+**What good answers look like**: a measurement of any 5.x model, which would replace the question; failing that, evidence from earlier generations of how far same-price successors moved in measured energy per token.
+
+---
+
 ## Resolved
 
 (Move entries here when they're answered in `research-log.md`.)

@@ -6,6 +6,35 @@ Newest entries appear at the top.
 
 ---
 
+## 2026-12-22: model additions, Claude Opus 5.6 and Claude Sonnet 5.6
+
+### Question
+
+Anthropic launched Opus 5.6 and Sonnet 5.6 on 2026-12-21. Neither is in the maintainer's usage yet. What energy values should their rows carry?
+
+### Methodology
+
+Pricing-proxy conventions of this file, applied from the nearest sibling. Inputs, all read 2026-12-22: the launch post (sources A.6), the API release notes entry of December 21, 2026, the pricing page, the models overview and the model-deprecations page. No search for third-party measurements was run in this pass: the models are one day old, and Sweep #4 (2026-12-05) found no measurement of any 5-generation model.
+
+### Findings and values
+
+- Opus 5.6: same 4 / 20 rate card as Opus 5.5 ("available at the same price"). The post makes no statement about compute to serve, unlike the Opus 5.5 post. Held flat at 288 / 1,440 Wh per MTok (in/out), band 45.
+- Sonnet 5.6: same 2 / 10 as Sonnet 5.5 ("priced the same per token"). Held flat at 195 / 965, band 40.
+- The post's cost claims are per task: Opus 5.6 "at a similar or lower cost per task", Sonnet 5.6 "around 10% more at default levels in Claude Code". Those follow from tokens used per task, which each event's token counts already carry. They are not per-token energy signals and were not applied.
+- Nothing read says the tokenizer changed; the inflation factor of 1.30 is carried over.
+- Not read verbatim: the last quarter of the launch post (its Availability section), cut off by the fetch.
+
+### What changed in `environmental-factors.toml`
+
+file_version 0.9.1 to 0.10: two new rows as above. No existing value changed.
+
+### Carry-forward
+
+- Both rows now stand on a chain of price proxies from Opus 5 and Sonnet 5 with no fresh anchor. Whether a same-price successor should carry a wider band than its predecessor is an open question in `docs/request-for-research.md`, for the next quarterly sweep.
+- First measurement of any 5.x model: revisit these with the rest of the generation.
+
+---
+
 ## 2026-12-12: factor file 0.9.1, comment only
 
 Not a sweep. An outside review (2026-12-11) found the `[defaults]` key `output_to_input_energy_ratio = 4` at odds with this log's "5x" for the file (Sweep #4, finding 4). No code reads the key; the rows carry their own ratios (5.0x Opus and Fable, 4.95x Sonnet, 4.71x Haiku 4.5 and 5.5). The comment now says so. No value changed. Recorded as A10 in `docs/roadmap-usage-schema-cost-energy.md`, which also records D-R11 to D-R17 (energy-model structure), signed off 2026-12-12.

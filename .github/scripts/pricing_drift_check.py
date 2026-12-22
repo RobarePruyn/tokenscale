@@ -88,11 +88,13 @@ TRACKED_MODELS = {
     "claude-fable-5-1": "Claude Fable 5.1",
     "claude-mythos-5-1": "Claude Mythos 5.1",
     "claude-fable-5": "Claude Fable 5",
+    "claude-opus-5-6": "Claude Opus 5.6",
     "claude-opus-5-5": "Claude Opus 5.5",
     "claude-opus-5": "Claude Opus 5",
     "claude-opus-4-8": "Claude Opus 4.8",
     "claude-opus-4-7": "Claude Opus 4.7",
     "claude-opus-4-6": "Claude Opus 4.6",
+    "claude-sonnet-5-6": "Claude Sonnet 5.6",
     "claude-sonnet-5-5": "Claude Sonnet 5.5",
     # Sonnet 5 was deferred in v0.1.20 (D4a) while it carried two-row
     # introductory pricing. Anthropic made the introductory price
@@ -123,6 +125,9 @@ CACHE_READ_MULTIPLIER_OVERRIDES = {
     # Sonnet 5.5 moved to 0.05x on 2026-10-08 (Issue #12); footnote 2 now
     # names both Opus 5.5 and Sonnet 5.5.
     "claude-sonnet-5-5": 0.05,
+    # Footnote 2 names Opus 5.6 and Sonnet 5.6 too (launched 2026-12-21).
+    "claude-opus-5-6": 0.05,
+    "claude-sonnet-5-6": 0.05,
 }
 
 EXPECTED_CACHE_MULTIPLIERS = {

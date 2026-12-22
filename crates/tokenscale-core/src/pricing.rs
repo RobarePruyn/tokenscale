@@ -1122,8 +1122,8 @@ valid_from_source = "launch post, 2026-05-28"
         let file = PricingFile::embedded_default().unwrap();
         let modifiers = &file.providers["anthropic"].modifiers;
         let count = |dimension: &str| modifiers.iter().filter(|m| m.dimension == dimension).count();
-        assert_eq!(count("speed"), 6);
-        assert_eq!(count("inference_geo"), 15);
+        assert_eq!(count("speed"), 7);
+        assert_eq!(count("inference_geo"), 17);
         assert_eq!(count("prompt_tier"), 1);
         assert_eq!(count("batch"), 0);
         let published = file.file_published.as_deref().unwrap();

@@ -45,8 +45,13 @@
 
 schema_version = 1
 file_status    = "production"
-file_version   = "1.9"
-file_published = "2026-12-21"
+file_version   = "1.10"
+file_published = "2026-12-22"
+# v1.10 (2026-12-22): Claude Opus 5.6 and Claude Sonnet 5.6, launched
+# 2026-12-21 at the rates of their 5.5 predecessors (D1 and D2 of
+# docs/roadmap-model-additions-5-6.md). Both join the US-only inference
+# modifier; Opus 5.6 gets a Fast mode modifier at 2x. Lifecycle notes for
+# Opus 4.5 (deprecated) and Sonnet 4.5 (retired). No existing rate changes.
 # v1.9 (2026-12-21): Fast mode at 2x for GPT-6.3 Astra and GPT-6 Luna,
 # from 2026-12-21, the day OpenAI's costs API first showed it billed.
 # No base rate changes. See the note above the row.
@@ -157,6 +162,36 @@ display_name = "Anthropic"
 # 0.025x and Opus 5.5 charges 0.05x (page footnotes 1 and 2). The file stores
 # cache_read as an absolute rate, so nothing structural changes; the drift
 # detector carries per-model overrides for the consistency check.
+
+# ---- Opus 5.6 and Sonnet 5.6 (v1.10, 2026-12-22) ----
+# Rates read from the live pricing page (markdown source) on 2026-12-22 and
+# identical to Opus 5.5 and Sonnet 5.5. Cache read 0.05x input per footnote
+# 2, which now names all four models. Neither model has a dated snapshot ID
+# on the models overview page, so there are no aliases.
+
+[[providers.anthropic.models."claude-opus-5-6"]]
+display_name              = "Claude Opus 5.6"
+valid_from                = "2026-12-21"
+input_usd_per_mtok        = 4.00
+output_usd_per_mtok       = 20.00
+cache_read_usd_per_mtok   = 0.20
+cache_write_5m_multiplier = 1.25
+cache_write_1h_multiplier = 2.00
+source_url                = "https://platform.claude.com/docs/en/about-claude/pricing"
+source_accessed_at        = "2026-12-22"
+launch_date_source        = "Launch 2026-12-21: Anthropic's launch post 'Introducing Claude Opus 5.6 and Claude Sonnet 5.6', https://www.anthropic.com/news/claude-opus-5-6, published Dec 21, 2026 ('available at the same price' as Opus 5.5). API release notes, December 21, 2026: 'It costs $4 USD per MTok of input and $20 USD per MTok of output.' Deprecations page retirement commitment 'Not sooner than December 21, 2027' agrees. Sourced, exact. Cache read 0.05x input per pricing page footnote 2."
+
+[[providers.anthropic.models."claude-sonnet-5-6"]]
+display_name              = "Claude Sonnet 5.6"
+valid_from                = "2026-12-21"
+input_usd_per_mtok        = 2.00
+output_usd_per_mtok       = 10.00
+cache_read_usd_per_mtok   = 0.10
+cache_write_5m_multiplier = 1.25
+cache_write_1h_multiplier = 2.00
+source_url                = "https://platform.claude.com/docs/en/about-claude/pricing"
+source_accessed_at        = "2026-12-22"
+launch_date_source        = "Launch 2026-12-21: the same launch post as Opus 5.6, https://www.anthropic.com/news/claude-opus-5-6, published Dec 21, 2026 ('priced the same per token' as Sonnet 5.5). API release notes, December 21, 2026: 'It costs $2 USD per MTok of input and $10 USD per MTok of output.' Deprecations page retirement commitment 'Not sooner than December 21, 2027' agrees. Sourced, exact. Cache read 0.05x input per pricing page footnote 2."
 
 # ---- Fable 5.2 and Mythos 5.2 (v1.5, 2026-11-13) ----
 # Rates re-verified against the live pricing page (markdown source) on
@@ -399,6 +434,7 @@ cache_write_1h_multiplier = 2.00
 source_url                = "https://platform.claude.com/docs/en/about-claude/pricing"
 source_accessed_at        = "2026-08-02"
 launch_date_source        = "Snapshot date encoded in the model ID (20251101); announced 2025-11-24. Bias-earlier rule picks the ID date. Sourced, exact."
+notes                     = "Deprecated 2026-11-23 per the model-deprecations page (read 2026-12-22); retirement 2027-01-22, recommended replacement claude-opus-5-6 or claude-opus-5-5. Rates unchanged while it remains available."
 
 [[providers.anthropic.models."claude-opus-4-1-20250805"]]
 display_name              = "Claude Opus 4.1"
@@ -451,7 +487,7 @@ cache_write_1h_multiplier = 2.00
 source_url                = "https://platform.claude.com/docs/en/about-claude/pricing"
 source_accessed_at        = "2026-08-02"
 launch_date_source        = "Snapshot date encoded in the model ID (20250929); announced the same day. Sourced, exact."
-notes                     = "Deprecated 2026-09-30 per the model-deprecations page (re-verified 2026-10-07); retirement 2026-11-30, recommended replacement claude-sonnet-5-5. Rates unchanged while it remains available."
+notes                     = "Deprecated 2026-09-30 and retired on Anthropic-operated platforms 2026-11-30 per the model-deprecations page (read 2026-12-22); recommended replacement claude-sonnet-5-6. The pricing page still lists the rate for Amazon Bedrock. Rates unchanged for past events."
 
 [[providers.anthropic.models."claude-sonnet-4-20250514"]]
 display_name              = "Claude Sonnet 4"
@@ -740,6 +776,20 @@ notes              = "8 / 40 per MTok against 4 / 20 standard (pricing page). Th
 [[providers.anthropic.modifiers]]
 dimension          = "speed"
 value              = "fast"
+models             = ["claude-opus-5-6"]
+valid_from         = "2026-12-21"
+input_mult         = 2.0
+output_mult        = 2.0
+cache_read_mult    = 2.0
+cache_write_mult   = 2.0
+source_url         = "https://platform.claude.com/docs/en/about-claude/pricing"
+source_accessed_at = "2026-12-22"
+valid_from_source  = "Release notes, December 21, 2026: \"On Claude Models on Google Cloud (Anthropic managed), we've launched fast mode for Claude Opus 5.6.\" The model launched the same day."
+notes              = "8 / 40 per MTok against 4 / 20 standard (pricing page Fast mode table, read 2026-12-22). The page adds: \"For Claude Opus 5.6, these prices apply on Claude Models on Google Cloud (Anthropic managed).\" No date was found for the Claude API. The entry is dated from launch so that a fast event on this model is never priced at the standard rate; no event can carry the flag where the feature does not exist. Re-verify the platforms when the Claude API gets it."
+
+[[providers.anthropic.modifiers]]
+dimension          = "speed"
+value              = "fast"
 models             = ["claude-opus-5"]
 valid_from         = "2026-10-15"
 input_mult         = 2.0
@@ -773,6 +823,7 @@ models             = [
     "claude-fable-5", "claude-mythos-5", "claude-sonnet-5", "claude-opus-5",
     "claude-fable-5-1", "claude-mythos-5-1", "claude-opus-5-5", "claude-sonnet-5-5",
     "claude-haiku-5-5", "claude-fable-5-2", "claude-mythos-5-2",
+    "claude-opus-5-6", "claude-sonnet-5-6",
 ]
 valid_from         = "2026-05-18"
 input_mult         = 1.1

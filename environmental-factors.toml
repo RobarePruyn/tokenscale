@@ -27,8 +27,13 @@
 
 schema_version = 1
 file_status = "production"
-file_version = "0.9.1"
-file_published = "2026-12-12"
+file_version = "0.10"
+file_published = "2026-12-22"
+# v0.10 (2026-12-22): rows for Claude Opus 5.6 and Claude Sonnet 5.6
+# (launched 2026-12-21), each held flat versus its 5.5 predecessor (D3 of
+# docs/roadmap-model-additions-5-6.md; research-log entry of the same date).
+# No measurement and no compute statement exists for either. No existing
+# value changes.
 # v0.9.1 (2026-12-12): comment only, no value change (A10 of
 # docs/roadmap-usage-schema-cost-energy.md). The [defaults] comment on
 # output_to_input_energy_ratio now says the key is informational and that
@@ -151,6 +156,38 @@ disclosure_status_accessed = "2026-12-05"  # re-verified Sweep #4; still nothing
 # assumption stays, flagged, and no blended default is invented (D-R5). The
 # "reference-srtv" grid row below carries the Memphis grid for comparison.
 # See docs/request-for-research.md "Claude serving-mix apportionment".
+
+# ---- Opus 5.6 and Sonnet 5.6 (v0.10, 2026-12-22) ----
+
+[providers.anthropic.models."claude-opus-5-6"]
+display_name = "Claude Opus 5.6"
+released_at = "2026-12-21"
+valid_from = "2026-12-21"
+source_doc = "docs/sources.md#G.1"
+confidence = "estimated"
+notes = "ESTIMATE: held flat versus Opus 5.5 on the pricing-unchanged proxy (4/20, identical; launch post 2026-12-21, https://www.anthropic.com/news/claude-opus-5-6: 'available at the same price'). The post makes no statement about compute to serve or energy. Its claim that Opus 5.6 does better 'at a similar or lower cost per task' is about tokens used per task, which the per-event token counts already carry. Band kept at the Opus 5.5 value; the estimate now stands two steps from Opus 5 with no fresh anchor (see docs/request-for-research.md)."
+wh_per_mtok_input = 288
+wh_per_mtok_output = 1440
+wh_per_mtok_cache_read = 29
+wh_per_mtok_cache_write_5m = 360
+wh_per_mtok_cache_write_1h = 360
+uncertainty_range_pct = 45
+tokenizer_token_count_inflation_factor = 1.30
+
+[providers.anthropic.models."claude-sonnet-5-6"]
+display_name = "Claude Sonnet 5.6"
+released_at = "2026-12-21"
+valid_from = "2026-12-21"
+source_doc = "docs/sources.md#G.1"
+confidence = "estimated"
+notes = "ESTIMATE: held flat versus Sonnet 5.5 on the pricing-unchanged proxy (2/10, identical; launch post 2026-12-21: 'priced the same per token'). No statement about compute to serve or energy. The post says Sonnet 5.6 'costs around 10% more at default levels in Claude Code'; that is tokens per task (thinking is always on), not energy per token, and the per-event token counts already carry it. Estimate range: -10% to +10% versus Sonnet 5.5."
+wh_per_mtok_input = 195
+wh_per_mtok_output = 965
+wh_per_mtok_cache_read = 20
+wh_per_mtok_cache_write_5m = 244
+wh_per_mtok_cache_write_1h = 244
+uncertainty_range_pct = 40
+tokenizer_token_count_inflation_factor = 1.30
 
 # ---- Claude 5.5 generation and 5.1 flagships (v0.7, 2026-10-07) ----
 
