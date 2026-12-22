@@ -13,8 +13,8 @@
     },
     {
       "alias": "sonnet",
-      "display_name": "Claude Sonnet 5.5",
-      "model": "claude-sonnet-5-5",
+      "display_name": "Claude Sonnet 5.6",
+      "model": "claude-sonnet-5-6",
       "relative_cost": 13.8,
       "usd_per_mtok": {
         "input": 2.0,
@@ -24,8 +24,8 @@
     },
     {
       "alias": "opus",
-      "display_name": "Claude Opus 5.5",
-      "model": "claude-opus-5-5",
+      "display_name": "Claude Opus 5.6",
+      "model": "claude-opus-5-6",
       "relative_cost": 27.5,
       "usd_per_mtok": {
         "input": 4.0,

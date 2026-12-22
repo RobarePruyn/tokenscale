@@ -56,7 +56,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "List-price cost and tokens over a recent period, grouped by model, by project, by session, or by provider. Claude usage only unless provider says otherwise. group_by=session with hours answers which sessions drove the last few hours of burn: each row carries the session id, its project directory, its models, and its share of the period's cost. Several sessions can share one project directory, so project grouping cannot answer that.",
+      "description": "List-price cost and tokens over a recent period, grouped by model, by project, by session, or by provider. Claude usage only unless provider says otherwise. source=openai_api is a different report: OpenAI API use with the cost OpenAI billed, which is real money and is never part of the other figures. group_by=session with hours answers which sessions drove the last few hours of burn: each row carries the session id, its project directory, its models, and its share of the period's cost. Several sessions can share one project directory, so project grouping cannot answer that.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -103,6 +103,13 @@
           },
           "since": {
             "description": "Start of the period as an RFC 3339 timestamp, e.g. 2026-12-07T09:00:00Z. Give at most one of days, hours, since.",
+            "type": "string"
+          },
+          "source": {
+            "description": "Report OpenAI API use instead: billed cost, a list-price check, tokens and requests, in whole UTC days (default 30). With it group_by is model, project, key or day, and provider, project and hours are not accepted.",
+            "enum": [
+              "openai_api"
+            ],
             "type": "string"
           }
         },

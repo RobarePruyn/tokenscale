@@ -1,5 +1,5 @@
 {
   "name": "tokenscale",
   "description": "tokenscale budget connector: read-only budget, cost and model-rate tools for Claude Code.",
-  "version": "0.1.35"
+  "version": "0.1.36"
 }

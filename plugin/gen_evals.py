@@ -98,8 +98,8 @@ rates = {"aliases": [
    "usd_per_mtok": {"input": i, "output": o, "cache_read": c}}
   for a, n, m, r, i, o, c in [
    ("haiku", "Claude Haiku 5.5", "claude-haiku-5-5", 1.0, 0.1, 0.5, 0.01),
-   ("sonnet", "Claude Sonnet 5.5", "claude-sonnet-5-5", 13.8, 2.0, 10.0, 0.1),
-   ("opus", "Claude Opus 5.5", "claude-opus-5-5", 27.5, 4.0, 20.0, 0.2),
+   ("sonnet", "Claude Sonnet 5.6", "claude-sonnet-5-6", 13.8, 2.0, 10.0, 0.1),
+   ("opus", "Claude Opus 5.6", "claude-opus-5-6", 27.5, 4.0, 20.0, 0.2),
    ("fable", "Claude Fable 5.2", "claude-fable-5-2", 42.5, 8.0, 40.0, 0.2)]],
   "notes": ["relative_cost is how many times more each alias costs than the cheapest, at this account's recent token mix. Costs are API list price."]}
 
